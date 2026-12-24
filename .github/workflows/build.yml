@@ -1,0 +1,27 @@
+name: Compiler le tweak
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Installer les outils
+        run: brew install ldid make dpkg
+      - name: Installer Theos
+        run: git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+      - name: Compiler
+        run: |
+          export THEOS="$HOME/theos"
+          gmake package FINALPACKAGE=1
+          mkdir -p sortie
+          cp packages/*.deb sortie/
+          find .theos -name "MonMenu.dylib" -exec cp {} sortie/ \;
+          ls -la sortie/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MonMenu
+          path: sortie/
