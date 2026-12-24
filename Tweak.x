@@ -7,7 +7,6 @@ static UITextField *champValeur = nil;
 static UILabel *labelStatut = nil;
 static NSMutableArray<NSNumber *> *adressesTrouvees = nil;
 
-// 1. Mode Turbo 120 FPS
 %hook CADisplayLink
 - (void)setPreferredFramesPerSecond:(NSInteger)fps {
     if (turboFPS) {
@@ -18,7 +17,6 @@ static NSMutableArray<NSNumber *> *adressesTrouvees = nil;
 }
 %end
 
-// 2. Fonctions du Scanner Mémoire (Int32)
 static void rechercherValeur(int32_t cible, BOOL affiner) {
     mach_port_t task = mach_task_self();
     if (!affiner || adressesTrouvees == nil) {
@@ -29,7 +27,7 @@ static void rechercherValeur(int32_t cible, BOOL affiner) {
             vm_region_basic_info_data_64_t info;
             mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
             mach_port_t object_name;
-            kern_return_t kr = vm_region_64(task, &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object_name);
+            kern_return_t kr = vm_region_64(task, &addr, &size, VM_REGION_BASIC_INFO_COUNT_64, (vm_region_info_t)&info, &count, &object_name);
             if (kr != KERN_SUCCESS) break;
 
             if ((info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE)) {
@@ -75,14 +73,12 @@ static void modifierValeurs(int32_t nouvelleValeur) {
     }
 }
 
-// 3. Interface du Mod Menu Flottant
 %hook UIWindow
 - (void)makeKeyAndVisible {
     %orig;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            // Bouton flottant
             UIButton *floatBtn = [UIButton buttonWithType:UIButtonTypeCustom];
             floatBtn.frame = CGRectMake(25, 110, 75, 36);
             floatBtn.backgroundColor = [UIColor colorWithRed:0.05 green:0.45 blue:0.95 alpha:0.92];
@@ -97,7 +93,6 @@ static void modifierValeurs(int32_t nouvelleValeur) {
             [floatBtn addGestureRecognizer:pan];
             [self addSubview:floatBtn];
 
-            // Panneau principal
             menuPanel = [[UIView alloc] initWithFrame:CGRectMake(30, 155, 270, 245)];
             menuPanel.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.95];
             menuPanel.layer.cornerRadius = 14;
@@ -112,7 +107,6 @@ static void modifierValeurs(int32_t nouvelleValeur) {
             titre.font = [UIFont boldSystemFontOfSize:14];
             [menuPanel addSubview:titre];
 
-            // Switch 120 FPS
             UILabel *lblFps = [[UILabel alloc] initWithFrame:CGRectMake(15, 40, 175, 28)];
             lblFps.text = @"Turbo Fluidité (120 FPS)";
             lblFps.textColor = [UIColor whiteColor];
@@ -123,7 +117,6 @@ static void modifierValeurs(int32_t nouvelleValeur) {
             [swFps addTarget:self action:@selector(basculerFPS:) forControlEvents:UIControlEventValueChanged];
             [menuPanel addSubview:swFps];
 
-            // Champ numérique
             champValeur = [[UITextField alloc] initWithFrame:CGRectMake(15, 78, 240, 34)];
             champValeur.backgroundColor = [UIColor whiteColor];
             champValeur.textColor = [UIColor blackColor];
@@ -133,7 +126,6 @@ static void modifierValeurs(int32_t nouvelleValeur) {
             champValeur.font = [UIFont systemFontOfSize:14];
             [menuPanel addSubview:champValeur];
 
-            // Bouton 1 : Nouvelle Recherche
             UIButton *btnChercher = [UIButton buttonWithType:UIButtonTypeSystem];
             btnChercher.frame = CGRectMake(15, 120, 115, 34);
             btnChercher.backgroundColor = [UIColor colorWithRed:0.1 green:0.5 blue:0.9 alpha:1.0];
@@ -144,7 +136,6 @@ static void modifierValeurs(int32_t nouvelleValeur) {
             [btnChercher addTarget:self action:@selector(actionChercher) forControlEvents:UIControlEventTouchUpInside];
             [menuPanel addSubview:btnChercher];
 
-            // Bouton 2 : Affiner
             UIButton *btnAffiner = [UIButton buttonWithType:UIButtonTypeSystem];
             btnAffiner.frame = CGRectMake(140, 120, 115, 34);
             btnAffiner.backgroundColor = [UIColor colorWithRed:0.9 green:0.55 blue:0.1 alpha:1.0];
@@ -155,7 +146,6 @@ static void modifierValeurs(int32_t nouvelleValeur) {
             [btnAffiner addTarget:self action:@selector(actionAffiner) forControlEvents:UIControlEventTouchUpInside];
             [menuPanel addSubview:btnAffiner];
 
-            // Bouton 3 : Modifier tout
             UIButton *btnModifier = [UIButton buttonWithType:UIButtonTypeSystem];
             btnModifier.frame = CGRectMake(15, 162, 240, 36);
             btnModifier.backgroundColor = [UIColor colorWithRed:0.15 green:0.75 blue:0.3 alpha:1.0];
@@ -166,7 +156,6 @@ static void modifierValeurs(int32_t nouvelleValeur) {
             [btnModifier addTarget:self action:@selector(actionModifier) forControlEvents:UIControlEventTouchUpInside];
             [menuPanel addSubview:btnModifier];
 
-            // Statut des résultats
             labelStatut = [[UILabel alloc] initWithFrame:CGRectMake(15, 206, 240, 25)];
             labelStatut.text = @"Prêt. Entrez votre montant actuel.";
             labelStatut.textColor = [UIColor lightGrayColor];
@@ -216,3 +205,13 @@ static void modifierValeurs(int32_t nouvelleValeur) {
     [champValeur resignFirstResponder];
     if (champValeur.text.length == 0 || adressesTrouvees.count == 0) return;
     int32_t val = [champValeur.text intValue];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        rechercherValeur(val, YES);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            labelStatut.text = [NSString stringWithFormat:@"Restant : %lu adresses", (unsigned long)adressesTrouvees.count];
+        });
+    });
+}
+
+%new
+- (void)actionModifier {
