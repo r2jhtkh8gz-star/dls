@@ -1,161 +1,188 @@
 #import <UIKit/UIKit.h>
-#import <QuartzCore/QuartzCore.h>
 #import <mach/mach.h>
 
-#define MAX_RES 1000000
-#define BLOC (1024 * 1024)
-
 static BOOL turboFPS = NO;
-static BOOL occupe = NO;
 static UIView *menuPanel = nil;
 static UITextField *champValeur = nil;
 static UILabel *labelStatut = nil;
-static NSMutableData *res = nil;
+static NSMutableArray<NSNumber *> *adressesTrouvees = nil;
 
-@interface UIWindow (Menu)
-- (void)ouvrirFermerMenu;
-- (void)deplacerBouton:(UIPanGestureRecognizer *)pan;
-- (void)basculerFPS:(UISwitch *)sender;
-- (void)actionChercher;
-- (void)actionAffiner;
-- (void)actionModifier;
-- (void)lancerRecherche:(BOOL)affiner;
-@end
-
-static NSUInteger nbRes(void) { return res.length / sizeof(vm_address_t); }
-
-static NSMapTable *liens(void) {
-    static NSMapTable *t;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ t = [NSMapTable weakToStrongObjectsMapTable]; });
-    return t;
-}
-
+// 1. Mode Turbo 120 FPS
 %hook CADisplayLink
-+ (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel {
-    CADisplayLink *link = %orig;
-    [liens() setObject:@0 forKey:link];
-    if (turboFPS) link.preferredFramesPerSecond = 0;
-    return link;
-}
 - (void)setPreferredFramesPerSecond:(NSInteger)fps {
-    [liens() setObject:@(fps) forKey:self];
-    %orig(turboFPS ? 120 : fps);
+    if (turboFPS) {
+        %orig(120);
+    } else {
+        %orig(fps);
+    }
 }
 %end
 
+// 2. Fonctions du Scanner Mémoire (Int32)
 static void rechercherValeur(int32_t cible, BOOL affiner) {
     mach_port_t task = mach_task_self();
-    NSMutableData *nouveau = [NSMutableData data];
-
-    if (affiner) {
-        const vm_address_t *a = (const vm_address_t *)res.bytes;
-        for (NSUInteger i = 0; i < nbRes(); i++) {
-            int32_t v = 0; vm_size_t lu = 0;
-            if (vm_read_overwrite(task, a[i], sizeof(v), (vm_address_t)&v, &lu) == KERN_SUCCESS && v == cible)
-                [nouveau appendBytes:&a[i] length:sizeof(a[i])];
-        }
-    } else {
-        uint8_t *buf = (uint8_t *)malloc(BLOC);
-        if (!buf) return;
-        vm_address_t addr = 0; vm_size_t size = 0;
-        while (nouveau.length / sizeof(vm_address_t) < MAX_RES) {
+    if (!affiner || adressesTrouvees == nil) {
+        adressesTrouvees = [NSMutableArray array];
+        vm_address_t addr = 0;
+        vm_size_t size = 0;
+        while (true) {
             vm_region_basic_info_data_64_t info;
-            mach_msg_type_number_t n = VM_REGION_BASIC_INFO_COUNT_64;
-            mach_port_t obj;
-            if (vm_region_64(task, &addr, &size, VM_REGION_BASIC_INFO_64,
-                             (vm_region_info_t)&info, &n, &obj) != KERN_SUCCESS) break;
+            mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t object_name;
+            kern_return_t kr = vm_region_64(task, &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object_name);
+            if (kr != KERN_SUCCESS) break;
+
             if ((info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE)) {
-                for (vm_size_t off = 0; off < size; off += BLOC) {
-                    vm_size_t lu = 0, len = MIN((vm_size_t)BLOC, size - off);
-                    if (vm_read_overwrite(task, addr + off, len, (vm_address_t)buf, &lu) != KERN_SUCCESS) continue;
-                    for (vm_size_t i = 0; i + 4 <= lu; i += 4) {
-                        vm_address_t x = addr + off + i;
-                        if (x >= (vm_address_t)buf && x < (vm_address_t)buf + BLOC) continue;
-                        if (*(int32_t *)(buf + i) == cible && nouveau.length / sizeof(x) < MAX_RES)
-                            [nouveau appendBytes:&x length:sizeof(x)];
+                vm_size_t bytesRead = 0;
+                uint8_t *buffer = (uint8_t *)malloc(size);
+                if (buffer) {
+                    if (vm_read_overwrite(task, addr, size, (vm_address_t)buffer, &bytesRead) == KERN_SUCCESS) {
+                        for (vm_size_t i = 0; i + sizeof(int32_t) <= bytesRead; i += 4) {
+                            int32_t val = *(int32_t *)(buffer + i);
+                            if (val == cible) {
+                                [adressesTrouvees addObject:@(addr + i)];
+                                if (adressesTrouvees.count >= 50000) break;
+                            }
+                        }
                     }
+                    free(buffer);
                 }
             }
             addr += size;
+            if (adressesTrouvees.count >= 50000) break;
         }
-        free(buf);
+    } else {
+        NSMutableArray<NSNumber *> *nouvellesAdresses = [NSMutableArray array];
+        for (NSNumber *numAddr in adressesTrouvees) {
+            vm_address_t addr = (vm_address_t)[numAddr unsignedLongLongValue];
+            int32_t val = 0;
+            vm_size_t bytesRead = 0;
+            if (vm_read_overwrite(task, addr, sizeof(int32_t), (vm_address_t)&val, &bytesRead) == KERN_SUCCESS) {
+                if (val == cible) {
+                    [nouvellesAdresses addObject:numAddr];
+                }
+            }
+        }
+        adressesTrouvees = nouvellesAdresses;
     }
-    res = nouveau;
 }
 
-static void modifierValeurs(int32_t v) {
-    const vm_address_t *a = (const vm_address_t *)res.bytes;
-    for (NSUInteger i = 0; i < nbRes(); i++)
-        vm_write(mach_task_self(), a[i], (vm_offset_t)&v, sizeof(v));
+static void modifierValeurs(int32_t nouvelleValeur) {
+    mach_port_t task = mach_task_self();
+    for (NSNumber *numAddr in adressesTrouvees) {
+        vm_address_t addr = (vm_address_t)[numAddr unsignedLongLongValue];
+        vm_write(task, addr, (vm_offset_t)&nouvelleValeur, sizeof(int32_t));
+    }
 }
 
-static UIButton *creerBouton(NSString *titre, CGRect cadre, UIColor *fond, id cible, SEL action) {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    b.frame = cadre;
-    b.backgroundColor = fond;
-    b.layer.cornerRadius = 8;
-    [b setTitle:titre forState:UIControlStateNormal];
-    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    [b addTarget:cible action:action forControlEvents:UIControlEventTouchUpInside];
-    return b;
-}
-
+// 3. Interface du Mod Menu Flottant
 %hook UIWindow
 - (void)makeKeyAndVisible {
     %orig;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            UIButton *flottant = creerBouton(@"MENU", CGRectMake(25, 60, 75, 36), [UIColor systemBlueColor], self, @selector(ouvrirFermerMenu));
-            [flottant addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(deplacerBouton:)]];
+            // Bouton flottant
+            UIButton *floatBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+            floatBtn.frame = CGRectMake(25, 110, 75, 36);
+            floatBtn.backgroundColor = [UIColor colorWithRed:0.05 green:0.45 blue:0.95 alpha:0.92];
+            floatBtn.layer.cornerRadius = 18;
+            floatBtn.layer.borderWidth = 1.5;
+            floatBtn.layer.borderColor = [UIColor whiteColor].CGColor;
+            [floatBtn setTitle:@"DLS 19" forState:UIControlStateNormal];
+            floatBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+            
+            [floatBtn addTarget:self action:@selector(ouvrirFermerMenu) forControlEvents:UIControlEventTouchUpInside];
+            UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(deplacerBouton:)];
+            [floatBtn addGestureRecognizer:pan];
+            [self addSubview:floatBtn];
 
-            menuPanel = [[UIView alloc] initWithFrame:CGRectMake(30, 105, 270, 245)];
+            // Panneau principal
+            menuPanel = [[UIView alloc] initWithFrame:CGRectMake(30, 155, 270, 245)];
             menuPanel.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.95];
             menuPanel.layer.cornerRadius = 14;
+            menuPanel.layer.borderWidth = 1.5;
+            menuPanel.layer.borderColor = [UIColor colorWithRed:0.05 green:0.45 blue:0.95 alpha:1.0].CGColor;
             menuPanel.hidden = YES;
 
-            UILabel *lblFps = [[UILabel alloc] initWithFrame:CGRectMake(15, 25, 175, 28)];
-            lblFps.text = @"Mode 120 FPS";
+            UILabel *titre = [[UILabel alloc] initWithFrame:CGRectMake(0, 8, 270, 24)];
+            titre.text = @"DLS 19 - SCANNER & FPS";
+            titre.textColor = [UIColor whiteColor];
+            titre.textAlignment = NSTextAlignmentCenter;
+            titre.font = [UIFont boldSystemFontOfSize:14];
+            [menuPanel addSubview:titre];
+
+            // Switch 120 FPS
+            UILabel *lblFps = [[UILabel alloc] initWithFrame:CGRectMake(15, 40, 175, 28)];
+            lblFps.text = @"Turbo Fluidité (120 FPS)";
             lblFps.textColor = [UIColor whiteColor];
+            lblFps.font = [UIFont systemFontOfSize:12];
             [menuPanel addSubview:lblFps];
 
-            UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(200, 23, 50, 28)];
-            [sw addTarget:self action:@selector(basculerFPS:) forControlEvents:UIControlEventValueChanged];
-            [menuPanel addSubview:sw];
+            UISwitch *swFps = [[UISwitch alloc] initWithFrame:CGRectMake(200, 38, 50, 28)];
+            [swFps addTarget:self action:@selector(basculerFPS:) forControlEvents:UIControlEventValueChanged];
+            [menuPanel addSubview:swFps];
 
-            champValeur = [[UITextField alloc] initWithFrame:CGRectMake(15, 70, 240, 34)];
+            // Champ numérique
+            champValeur = [[UITextField alloc] initWithFrame:CGRectMake(15, 78, 240, 34)];
             champValeur.backgroundColor = [UIColor whiteColor];
             champValeur.textColor = [UIColor blackColor];
-            champValeur.placeholder = @"Valeur actuelle";
+            champValeur.placeholder = @"Ex: 100 puis 500...";
             champValeur.keyboardType = UIKeyboardTypeNumberPad;
             champValeur.borderStyle = UITextBorderStyleRoundedRect;
+            champValeur.font = [UIFont systemFontOfSize:14];
             [menuPanel addSubview:champValeur];
 
-            [menuPanel addSubview:creerBouton(@"1. Chercher", CGRectMake(15, 115, 115, 34), [UIColor systemBlueColor], self, @selector(actionChercher))];
-            [menuPanel addSubview:creerBouton(@"2. Affiner", CGRectMake(140, 115, 115, 34), [UIColor systemOrangeColor], self, @selector(actionAffiner))];
-            [menuPanel addSubview:creerBouton(@"3. Modifier", CGRectMake(15, 160, 240, 36), [UIColor systemGreenColor], self, @selector(actionModifier))];
+            // Bouton 1 : Nouvelle Recherche
+            UIButton *btnChercher = [UIButton buttonWithType:UIButtonTypeSystem];
+            btnChercher.frame = CGRectMake(15, 120, 115, 34);
+            btnChercher.backgroundColor = [UIColor colorWithRed:0.1 green:0.5 blue:0.9 alpha:1.0];
+            btnChercher.layer.cornerRadius = 8;
+            [btnChercher setTitle:@"1. Chercher" forState:UIControlStateNormal];
+            [btnChercher setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            btnChercher.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+            [btnChercher addTarget:self action:@selector(actionChercher) forControlEvents:UIControlEventTouchUpInside];
+            [menuPanel addSubview:btnChercher];
 
+            // Bouton 2 : Affiner
+            UIButton *btnAffiner = [UIButton buttonWithType:UIButtonTypeSystem];
+            btnAffiner.frame = CGRectMake(140, 120, 115, 34);
+            btnAffiner.backgroundColor = [UIColor colorWithRed:0.9 green:0.55 blue:0.1 alpha:1.0];
+            btnAffiner.layer.cornerRadius = 8;
+            [btnAffiner setTitle:@"2. Affiner" forState:UIControlStateNormal];
+            [btnAffiner setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            btnAffiner.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+            [btnAffiner addTarget:self action:@selector(actionAffiner) forControlEvents:UIControlEventTouchUpInside];
+            [menuPanel addSubview:btnAffiner];
+
+            // Bouton 3 : Modifier tout
+            UIButton *btnModifier = [UIButton buttonWithType:UIButtonTypeSystem];
+            btnModifier.frame = CGRectMake(15, 162, 240, 36);
+            btnModifier.backgroundColor = [UIColor colorWithRed:0.15 green:0.75 blue:0.3 alpha:1.0];
+            btnModifier.layer.cornerRadius = 8;
+            [btnModifier setTitle:@"3. Modifier les résultats" forState:UIControlStateNormal];
+            [btnModifier setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            btnModifier.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+            [btnModifier addTarget:self action:@selector(actionModifier) forControlEvents:UIControlEventTouchUpInside];
+            [menuPanel addSubview:btnModifier];
+
+            // Statut des résultats
             labelStatut = [[UILabel alloc] initWithFrame:CGRectMake(15, 206, 240, 25)];
-            labelStatut.text = @"Prêt";
+            labelStatut.text = @"Prêt. Entrez votre montant actuel.";
             labelStatut.textColor = [UIColor lightGrayColor];
             labelStatut.textAlignment = NSTextAlignmentCenter;
-            labelStatut.font = [UIFont systemFontOfSize:12];
+            labelStatut.font = [UIFont systemFontOfSize:11];
             [menuPanel addSubview:labelStatut];
 
             [self addSubview:menuPanel];
-            [self addSubview:flottant];
         });
     });
 }
 
 %new
 - (void)deplacerBouton:(UIPanGestureRecognizer *)pan {
-    CGPoint t = [pan translationInView:self];
-    CGFloat x = MAX(40, MIN(self.bounds.size.width - 40, pan.view.center.x + t.x));
-    CGFloat y = MAX(40, MIN(self.bounds.size.height - 40, pan.view.center.y + t.y));
-    pan.view.center = CGPointMake(x, y);
+    CGPoint translation = [pan translationInView:self];
+    pan.view.center = CGPointMake(pan.view.center.x + translation.x, pan.view.center.y + translation.y);
     [pan setTranslation:CGPointZero inView:self];
 }
 
@@ -168,42 +195,24 @@ static UIButton *creerBouton(NSString *titre, CGRect cadre, UIColor *fond, id ci
 %new
 - (void)basculerFPS:(UISwitch *)sender {
     turboFPS = sender.isOn;
-    for (CADisplayLink *link in [[liens() keyEnumerator] allObjects]) {
-        link.preferredFramesPerSecond = [[liens() objectForKey:link] integerValue];
-    }
 }
 
 %new
-- (void)lancerRecherche:(BOOL)affiner {
+- (void)actionChercher {
     [champValeur resignFirstResponder];
-    if (occupe || champValeur.text.length == 0 || (affiner && nbRes() == 0)) return;
+    if (champValeur.text.length == 0) return;
     int32_t val = [champValeur.text intValue];
-    occupe = YES;
     labelStatut.text = @"Recherche en cours...";
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        rechercherValeur(val, affiner);
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        rechercherValeur(val, NO);
         dispatch_async(dispatch_get_main_queue(), ^{
-            occupe = NO;
-            labelStatut.text = [NSString stringWithFormat:@"Trouvé : %lu adresses", (unsigned long)nbRes()];
+            labelStatut.text = [NSString stringWithFormat:@"Trouvé : %lu adresses", (unsigned long)adressesTrouvees.count];
         });
     });
 }
 
 %new
-- (void)actionChercher { [self lancerRecherche:NO]; }
-
-%new
-- (void)actionAffiner { [self lancerRecherche:YES]; }
-
-%new
-- (void)actionModifier {
+- (void)actionAffiner {
     [champValeur resignFirstResponder];
-    if (occupe || champValeur.text.length == 0) return;
-    if (nbRes() == 0 || nbRes() > 10) {
-        labelStatut.text = @"Affinez jusqu'à 10 résultats max";
-        return;
-    }
-    modifierValeurs([champValeur.text intValue]);
-    labelStatut.text = @"Valeurs modifiées";
-}
-%end
+    if (champValeur.text.length == 0 || adressesTrouvees.count == 0) return;
+    int32_t val = [champValeur.text intValue];
