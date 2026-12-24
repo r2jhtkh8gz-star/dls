@@ -1,0 +1,9 @@
+Package: com.exemple.monmenu
+Name: MonMenu
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: Menu pour un jeu hors ligne
+Maintainer: Moi
+Author: Moi
+Section: Tweaks
+Depends: mobilesubstrate
