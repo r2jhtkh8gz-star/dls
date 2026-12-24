@@ -1,11 +1,13 @@
 ARCHS := arm64
 TARGET := iphone:clang:latest:15.0
+ADDITIONAL_CFLAGS = -Wno-error
 
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = MonMenu
 
 MonMenu_FILES = Tweak.m
+MonMenu_USE_SUBSTRATE = 0
 MonMenu_CFLAGS = -fobjc-arc
 MonMenu_FRAMEWORKS = UIKit Foundation
 
