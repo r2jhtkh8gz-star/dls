@@ -5,7 +5,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = MonMenu
 
-MonMenu_FILES = Tweak.x
+MonMenu_FILES = Tweak.m
 MonMenu_CFLAGS = -fobjc-arc
 MonMenu_FRAMEWORKS = UIKit Foundation
 
