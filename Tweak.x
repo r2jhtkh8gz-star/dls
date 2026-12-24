@@ -80,13 +80,13 @@ static void modifierValeurs(int32_t nouvelleValeur) {
     dispatch_once(&onceToken, ^{
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             UIButton *floatBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-            floatBtn.frame = CGRectMake(25, 110, 75, 36);
+            floatBtn.frame = CGRectMake(25, 110, 85, 36);
             floatBtn.backgroundColor = [UIColor colorWithRed:0.05 green:0.45 blue:0.95 alpha:0.92];
             floatBtn.layer.cornerRadius = 18;
             floatBtn.layer.borderWidth = 1.5;
             floatBtn.layer.borderColor = [UIColor whiteColor].CGColor;
-            [floatBtn setTitle:@"DLS 19" forState:UIControlStateNormal];
-            floatBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+            [floatBtn setTitle:@"MOD MENU" forState:UIControlStateNormal];
+            floatBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
             
             [floatBtn addTarget:self action:@selector(ouvrirFermerMenu) forControlEvents:UIControlEventTouchUpInside];
             UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(deplacerBouton:)];
@@ -101,7 +101,7 @@ static void modifierValeurs(int32_t nouvelleValeur) {
             menuPanel.hidden = YES;
 
             UILabel *titre = [[UILabel alloc] initWithFrame:CGRectMake(0, 8, 270, 24)];
-            titre.text = @"DLS 19 - SCANNER & FPS";
+            titre.text = @"MOD MENU UNIVERSEL";
             titre.textColor = [UIColor whiteColor];
             titre.textAlignment = NSTextAlignmentCenter;
             titre.font = [UIFont boldSystemFontOfSize:14];
@@ -215,3 +215,14 @@ static void modifierValeurs(int32_t nouvelleValeur) {
 
 %new
 - (void)actionModifier {
+    [champValeur resignFirstResponder];
+    if (champValeur.text.length == 0 || adressesTrouvees.count == 0) return;
+    if (adressesTrouvees.count > 20) {
+        labelStatut.text = @"Trop de résultats ! Affinez encore.";
+        return;
+    }
+    int32_t nouvelleVal = [champValeur.text intValue];
+    modifierValeurs(nouvelleVal);
+    labelStatut.text = [NSString stringWithFormat:@"Modifié en %d !", nouvelleVal];
+}
+%end
