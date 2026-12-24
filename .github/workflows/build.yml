@@ -6,17 +6,13 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Installer les outils
-        run: brew install ldid make dpkg
-      - name: Installer Theos
-        run: git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+      - uses: Randomblock1/theos-action@v1
       - name: Compiler
         run: |
-          export THEOS="$HOME/theos"
-          gmake package FINALPACKAGE=1
+          make package FINALPACKAGE=1
           mkdir -p sortie
           cp packages/*.deb sortie/
           find .theos -name "MonMenu.dylib" -exec cp {} sortie/ \;
