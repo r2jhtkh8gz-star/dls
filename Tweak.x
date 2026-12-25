@@ -1,87 +1,9 @@
 #import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
 #import <mach/mach.h>
 #import <objc/runtime.h>
 #import <string.h>
 #import <math.h>
-
-#import <Foundation/Foundation.h>
-#import <Security/Security.h>
-
-static unsigned long hashCodeVIP(NSString *str) {
-    unsigned long hash = 5381;
-    const char *cStr = [[str lowercaseString] UTF8String];
-    if (!cStr) return 0;
-    int c;
-    while ((c = *cStr++)) {
-        hash = ((hash << 5) + hash) + c;
-    }
-    return hash;
-}
-
-static BOOL codeDejaUtiliseVIP(unsigned long hashCode) {
-    NSString *keyID = [NSString stringWithFormat:@"VIP_USED_%lu", hashCode];
-    if ([[NSUserDefaults standardUserDefaults] boolForKey:keyID]) {
-        return YES;
-    }
-    NSDictionary *query = @{
-        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService: @"com.supermodmenu.vip.blacklist",
-        (__bridge id)kSecAttrAccount: keyID,
-        (__bridge id)kSecReturnData: @NO
-    };
-    return (SecItemCopyMatching((__bridge CFDictionaryRef)query, NULL) == errSecSuccess);
-}
-
-static void marquerCodeCommeUtiliseVIP(unsigned long hashCode) {
-    NSString *keyID = [NSString stringWithFormat:@"VIP_USED_%lu", hashCode];
-    NSUserDefaults *prefs = [NSUserDefaults standardUserDefaults];
-    [prefs setBool:YES forKey:keyID];
-    [prefs synchronize];
-    
-    NSData *val = [@"USED" dataUsingEncoding:NSUTF8StringEncoding];
-    NSDictionary *item = @{
-        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService: @"com.supermodmenu.vip.blacklist",
-        (__bridge id)kSecAttrAccount: keyID,
-        (__bridge id)kSecValueData: val
-    };
-    SecItemAdd((__bridge CFDictionaryRef)item, NULL);
-}
-
-static NSTimeInterval dureePourCodeVIP(NSString *saisie, unsigned long *outHash) {
-    NSString *clean = [saisie stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    unsigned long h = hashCodeVIP(clean);
-    if (outHash) *outHash = h;
-    
-    NSTimeInterval duree = 0;
-    if (h == hashCodeVIP(@"Hamid"))          duree = -1;
-    else if (h == hashCodeVIP(@"Max"))       duree = 7200;
-    else if (h == hashCodeVIP(@"Hassan"))    duree = 86400;
-    else if (h == hashCodeVIP(@"Oumar"))     duree = 3600;
-    else if (h == hashCodeVIP(@"Abdoullay")) duree = 172800;
-    else if (h == hashCodeVIP(@"Tougoud"))   duree = 600;
-    else if (h == hashCodeVIP(@"Kerim"))     duree = 2592000;
-    else return 0;
-    
-    if (duree > 0 && codeDejaUtiliseVIP(h)) {
-        return -2;
-    }
-    return duree;
-}
-
-static BOOL horlogeValideVIP(void) {
-    NSUserDefaults *prefs = [NSUserDefaults standardUserDefaults];
-    NSTimeInterval maintenant = [[NSDate date] timeIntervalSince1970];
-    NSTimeInterval derniereHeure = [prefs doubleForKey:@"VIP_LastTimestamp"];
-    
-    if (derniereHeure > 0 && maintenant < (derniereHeure - 60)) {
-        return NO;
-    }
-    [prefs setDouble:maintenant forKey:@"VIP_LastTimestamp"];
-    [prefs synchronize];
-    return YES;
-}
-
 
 static BOOL turboFPS = NO;
 static BOOL blockAds = NO;
@@ -105,6 +27,23 @@ static UILabel *labelStatut = nil;
 static UIButton *btnTheme = nil;
 
 static NSMutableArray<NSNumber *> *adressesTrouvees = nil;
+
+static UIView *loginPanel = nil;
+static UITextField *champCodeVIP = nil;
+static UILabel *labelErreurVIP = nil;
+static UILabel *labelChronoVIP = nil;
+static BOOL licenceActive = NO;
+static BOOL estProprietaire = NO;
+
+static NSTimeInterval dureePourCode(NSString *code) {
+    if ([code isEqualToString:@"Hamid"]) return -1;
+    if ([code isEqualToString:@"Tougoud"]) return 600;
+    if ([code isEqualToString:@"Oumar"]) return 3600;
+    if ([code isEqualToString:@"Hassan"]) return 86400;
+    if ([code isEqualToString:@"Abdoullay"]) return 172800;
+    if ([code isEqualToString:@"Kerim"]) return 2592000;
+    return 0;
+}
 
 static UIColor *couleurThemeActuel(void) {
     switch (indexTheme) {
