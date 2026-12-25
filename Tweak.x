@@ -748,7 +748,191 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
         [gtaPanel addSubview:b];
     }
     [win addSubview:gtaPanel];
+        // Bandeau du chronomètre VIP dans le menu principal
+    labelChronoVIP = [[UILabel alloc] initWithFrame:CGRectMake(12, 342, 281, 18)];
+    labelChronoVIP.text = @"Statut : Vérification...";
+    labelChronoVIP.textColor = theme;
+    labelChronoVIP.textAlignment = NSTextAlignmentCenter;
+    labelChronoVIP.font = [UIFont boldSystemFontOfSize:10];
+    [menuPanel addSubview:labelChronoVIP];
+
+    // Panneau de verrouillage par Code VIP
+    loginPanel = [[UIView alloc] initWithFrame:CGRectMake(35, 115, 280, 215)];
+    loginPanel.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.98];
+    loginPanel.layer.cornerRadius = 15;
+    loginPanel.layer.borderWidth = 2.0;
+    loginPanel.layer.borderColor = theme.CGColor;
+    loginPanel.hidden = YES;
+
+    UIPanGestureRecognizer *panLogin = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragView:)];
+    [loginPanel addGestureRecognizer:panLogin];
+
+    UILabel *lblLock = [[UILabel alloc] initWithFrame:CGRectMake(10, 12, 260, 24)];
+    lblLock.text = @"ACTIVATION VIP REQUISE";
+    lblLock.textColor = theme;
+    lblLock.textAlignment = NSTextAlignmentCenter;
+    lblLock.font = [UIFont boldSystemFontOfSize:14];
+    [loginPanel addSubview:lblLock];
+
+    UILabel *lblSubLock = [[UILabel alloc] initWithFrame:CGRectMake(15, 38, 250, 30)];
+    lblSubLock.text = @"Entrez votre clé d'accès personnelle pour débloquer le menu.";
+    lblSubLock.textColor = [UIColor lightGrayColor];
+    lblSubLock.textAlignment = NSTextAlignmentCenter;
+    lblSubLock.numberOfLines = 2;
+    lblSubLock.font = [UIFont systemFontOfSize:11];
+    [loginPanel addSubview:lblSubLock];
+
+    champCodeVIP = [[UITextField alloc] initWithFrame:CGRectMake(20, 76, 240, 36)];
+    champCodeVIP.backgroundColor = [UIColor whiteColor];
+    champCodeVIP.textColor = [UIColor blackColor];
+    champCodeVIP.placeholder = @"Entrez votre code VIP...";
+    champCodeVIP.autocorrectionType = UITextAutocorrectionTypeNo;
+    champCodeVIP.autocapitalizationType = UITextAutocapitalizationTypeWords;
+    champCodeVIP.borderStyle = UITextBorderStyleRoundedRect;
+    champCodeVIP.textAlignment = NSTextAlignmentCenter;
+    champCodeVIP.font = [UIFont boldSystemFontOfSize:14];
+
+    UIToolbar *tbVIP = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 38)];
+    UIBarButtonItem *flexVIP = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+    UIBarButtonItem *doneVIP = [[UIBarButtonItem alloc] initWithTitle:@"Fermer Clavier" style:UIBarButtonItemStyleDone target:champCodeVIP action:@selector(resignFirstResponder)];
+    tbVIP.items = @[flexVIP, doneVIP];
+    champCodeVIP.inputAccessoryView = tbVIP;
+    [loginPanel addSubview:champCodeVIP];
+
+    UIButton *btnValiderCode = [UIButton buttonWithType:UIButtonTypeSystem];
+    btnValiderCode.frame = CGRectMake(20, 122, 240, 38);
+    btnValiderCode.backgroundColor = theme;
+    btnValiderCode.layer.cornerRadius = 8;
+    [btnValiderCode setTitle:@"ACTIVER LE MENU" forState:UIControlStateNormal];
+    [btnValiderCode setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+    btnValiderCode.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    [btnValiderCode addTarget:self action:@selector(validerCodeVIP) forControlEvents:UIControlEventTouchUpInside];
+    [loginPanel addSubview:btnValiderCode];
+
+    labelErreurVIP = [[UILabel alloc] initWithFrame:CGRectMake(15, 168, 250, 34)];
+    labelErreurVIP.text = @"";
+    labelErreurVIP.textColor = [UIColor systemRedColor];
+    labelErreurVIP.textAlignment = NSTextAlignmentCenter;
+    labelErreurVIP.numberOfLines = 2;
+    labelErreurVIP.font = [UIFont boldSystemFontOfSize:11];
+    [loginPanel addSubview:labelErreurVIP];
+
+    [win addSubview:loginPanel];
+
+    // Vérification initiale de la licence + minuteur chaque seconde
+    [self verifierLicenceEnDirect];
+    [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+        [self verifierLicenceEnDirect];
+    }];
+
 }
+- (void)verifierLicenceEnDirect {
+    NSUserDefaults *prefs = [NSUserDefaults standardUserDefaults];
+    NSString *codeActif = [prefs stringForKey:@"VIP_ActiveCode"];
+
+    if (!codeActif || codeActif.length == 0) {
+        licenceActive = NO;
+        estProprietaire = NO;
+        return;
+    }
+
+    if ([codeActif isEqualToString:@"Hamid"]) {
+        licenceActive = YES;
+        estProprietaire = YES;
+        if (labelChronoVIP) {
+            labelChronoVIP.text = @"VIP : Propriétaire Hamid (Illimité)";
+        }
+        return;
+    }
+
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    NSTimeInterval lastSeen = [prefs doubleForKey:@"VIP_LastTimestamp"];
+    NSTimeInterval expireAt = [prefs doubleForKey:@"VIP_ExpireTimestamp"];
+
+    if (lastSeen > 0 && (now + 60.0) < lastSeen) {
+        expireAt = 0;
+    }
+
+    if (now >= expireAt || expireAt <= 0) {
+        NSMutableArray *expires = [[prefs arrayForKey:@"VIP_ExpiredList"] mutableCopy] ?: [NSMutableArray array];
+        if (![expires containsObject:codeActif]) {
+            [expires addObject:codeActif];
+            [prefs setObject:expires forKey:@"VIP_ExpiredList"];
+        }
+        [prefs removeObjectForKey:@"VIP_ActiveCode"];
+        [prefs removeObjectForKey:@"VIP_ExpireTimestamp"];
+        [prefs synchronize];
+
+        licenceActive = NO;
+        estProprietaire = NO;
+        freezeValues = NO;
+        menuPanel.hidden = YES;
+        listePanel.hidden = YES;
+        gtaPanel.hidden = YES;
+        loginPanel.hidden = NO;
+        labelErreurVIP.text = [NSString stringWithFormat:@"Le code '%@' a expiré définitivement !", codeActif];
+        return;
+    }
+
+    [prefs setDouble:now forKey:@"VIP_LastTimestamp"];
+    licenceActive = YES;
+    estProprietaire = NO;
+
+    NSInteger restant = (NSInteger)(expireAt - now);
+    NSInteger jours = restant / 86400;
+    NSInteger heures = (restant % 86400) / 3600;
+    NSInteger minutes = (restant % 3600) / 60;
+    NSInteger secondes = restant % 60;
+
+    if (labelChronoVIP) {
+        if (jours > 0) {
+            labelChronoVIP.text = [NSString stringWithFormat:@"%@ : %ldj %02ldh %02ldm %02lds", codeActif, (long)jours, (long)heures, (long)minutes, (long)secondes];
+        } else {
+            labelChronoVIP.text = [NSString stringWithFormat:@"%@ : %02ldh %02ldm %02lds", codeActif, (long)heures, (long)minutes, (long)secondes];
+        }
+    }
+}
+
+- (void)validerCodeVIP {
+    [champCodeVIP resignFirstResponder];
+    NSString *saisie = [champCodeVIP.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (saisie.length == 0) {
+        labelErreurVIP.text = @"Veuillez entrer un code.";
+        return;
+    }
+
+    NSUserDefaults *prefs = [NSUserDefaults standardUserDefaults];
+    NSArray *expires = [prefs arrayForKey:@"VIP_ExpiredList"];
+    if (expires && [expires containsObject:saisie] && ![saisie isEqualToString:@"Hamid"]) {
+        labelErreurVIP.text = @"Ce code a déjà expiré et est bloqué à vie !";
+        return;
+    }
+
+    NSTimeInterval duree = dureePourCode(saisie);
+    if (duree == 0) {
+        labelErreurVIP.text = @"Code invalide ou inconnu.";
+        return;
+    }
+
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    [prefs setObject:saisie forKey:@"VIP_ActiveCode"];
+    [prefs setDouble:now forKey:@"VIP_LastTimestamp"];
+
+    if (duree > 0) {
+        [prefs setDouble:(now + duree) forKey:@"VIP_ExpireTimestamp"];
+    } else {
+        [prefs removeObjectForKey:@"VIP_ExpireTimestamp"];
+    }
+    [prefs synchronize];
+
+    labelErreurVIP.text = @"";
+    champCodeVIP.text = @"";
+    [self verifierLicenceEnDirect];
+
+    loginPanel.hidden = YES;
+    menuPanel.hidden = NO;
+}
+
 - (void)dragView:(UIPanGestureRecognizer *)pan {
     UIView *sv = pan.view.superview;
     CGPoint t = [pan translationInView:sv];
@@ -758,12 +942,25 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
 
 - (void)toggleMenu {
     [champValeur resignFirstResponder];
+    [champCodeVIP resignFirstResponder];
+    [self verifierLicenceEnDirect];
+
+    if (!licenceActive) {
+        menuPanel.hidden = YES;
+        listePanel.hidden = YES;
+        gtaPanel.hidden = YES;
+        loginPanel.hidden = !loginPanel.hidden;
+        return;
+    }
+
+    loginPanel.hidden = YES;
     menuPanel.hidden = !menuPanel.hidden;
     if (menuPanel.hidden) {
         listePanel.hidden = YES;
         gtaPanel.hidden = YES;
     }
 }
+
 
 - (void)toggleListeAdresses {
     listePanel.hidden = !listePanel.hidden;
