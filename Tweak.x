@@ -7,20 +7,36 @@
 static BOOL turboFPS = NO;
 static BOOL blockAds = NO;
 static BOOL freezeValues = NO;
-static NSInteger modeScan = 0; // 0 = Int32, 1 = Float, 2 = Texte
+static NSInteger modeScan = 0;   // 0 = Int32, 1 = Int16, 2 = Float, 3 = Texte
+static NSInteger indexTheme = 0; // 0 = Or, 1 = Cyan, 2 = Emeraude, 3 = Rouge
+
 static NSUInteger longueurTexteInitial = 0;
 static int32_t valeurFreezeInt = 0;
+static int16_t valeurFreezeInt16 = 0;
 static float valeurFreezeFloat = 0.0f;
 
+static UIButton *floatBtn = nil;
 static UIView *menuPanel = nil;
+static UIView *listePanel = nil;
+static UIView *gtaPanel = nil;
+static UITableView *tableAdresses = nil;
 static UISegmentedControl *segmentType = nil;
 static UITextField *champValeur = nil;
 static UILabel *labelStatut = nil;
-static NSMutableArray<NSNumber *> *adressesTrouvees = nil;
-static UIImage *imagePersonnalisee = nil;
+static UIButton *btnTheme = nil;
 
+static NSMutableArray<NSNumber *> *adressesTrouvees = nil;
+
+static UIColor *couleurThemeActuel(void) {
+    switch (indexTheme) {
+        case 1: return [UIColor colorWithRed:0.0 green:0.82 blue:0.95 alpha:1.0]; // Cyan Neon
+        case 2: return [UIColor colorWithRed:0.12 green:0.80 blue:0.42 alpha:1.0]; // Emeraude
+        case 3: return [UIColor colorWithRed:0.92 green:0.22 blue:0.25 alpha:1.0]; // Rouge Racing
+        default: return [UIColor colorWithRed:0.95 green:0.75 blue:0.15 alpha:1.0]; // Or VIP
+    }
+}
 // ==========================================
-// 1. HOOKS : 120 FPS + ANTI-PUBS
+// 1. HOOKS : 120 FPS + DOUBLE ANTI-PUB
 // ==========================================
 static void (*orig_setPreferredFramesPerSecond)(id, SEL, NSInteger);
 static void custom_setPreferredFramesPerSecond(id self, SEL _cmd, NSInteger fps) {
@@ -44,18 +60,49 @@ static void custom_presentViewController(id self, SEL _cmd, UIViewController *vc
         orig_presentViewController(self, _cmd, vc, flag, completion);
     }
 }
+
+static void (*orig_didAddSubview)(id, SEL, UIView *);
+static void custom_didAddSubview(id self, SEL _cmd, UIView *subview) {
+    if (orig_didAddSubview) {
+        orig_didAddSubview(self, _cmd, subview);
+    }
+    if (blockAds && subview) {
+        NSString *clsName = NSStringFromClass([subview class]);
+        if ([clsName containsString:@"GADBanner"] || [clsName containsString:@"GADAdView"] ||
+            [clsName containsString:@"ALAdView"] || [clsName containsString:@"MPAdView"] ||
+            [clsName containsString:@"UnityAdsBanner"]) {
+            subview.hidden = YES;
+            subview.alpha = 0.0;
+        }
+    }
+}
+
 // ==========================================
-// 2. SCANNER MÉMOIRE UNIVERSEL (INT / FLOAT / TEXTE)
+// 2. ENVOI DES CODES DE TRICHE GTA (CLAVIER INTERNE)
+// ==========================================
+static void injecterFrappeClavier(UIView *racine, NSString *code) {
+    for (UIView *sub in racine.subviews) {
+        if ([sub conformsToProtocol:@protocol(UIKeyInput)] && sub != champValeur) {
+            id<UIKeyInput> input = (id<UIKeyInput>)sub;
+            for (NSUInteger i = 0; i < code.length; i++) {
+                NSString *lettre = [code substringWithRange:NSMakeRange(i, 1)];
+                [input insertText:lettre];
+            }
+        }
+        injecterFrappeClavier(sub, code);
+    }
+}
+// ==========================================
+// 3. SCANNER MÉMOIRE : INT32 & INT16 (GTA)
 // ==========================================
 static void scannerMemoire(NSString *saisie, BOOL affiner) {
     mach_port_t task = mach_task_self();
 
-    if (modeScan == 0) { // INT32
+    if (modeScan == 0) { // INT32 (4 octets)
         int32_t cible = [saisie intValue];
         if (!affiner || !adressesTrouvees) {
             adressesTrouvees = [NSMutableArray array];
-            vm_address_t addr = 0;
-            vm_size_t size = 0;
+            vm_address_t addr = 0; vm_size_t size = 0;
             while (true) {
                 vm_region_basic_info_data_64_t info;
                 mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
@@ -82,8 +129,7 @@ static void scannerMemoire(NSString *saisie, BOOL affiner) {
         } else {
             NSMutableArray *res = [NSMutableArray array];
             for (NSNumber *n in adressesTrouvees) {
-                int32_t val = 0;
-                vm_size_t read = 0;
+                int32_t val = 0; vm_size_t read = 0;
                 if (vm_read_overwrite(task, [n unsignedLongLongValue], 4, (vm_address_t)&val, &read) == KERN_SUCCESS && val == cible) {
                     [res addObject:n];
                 }
@@ -91,12 +137,51 @@ static void scannerMemoire(NSString *saisie, BOOL affiner) {
             adressesTrouvees = res;
         }
     }
-    else if (modeScan == 1) { // FLOAT
+    else if (modeScan == 1) { // INT16 (2 octets - Munitions GTA)
+        int16_t cible = (int16_t)[saisie intValue];
+        if (!affiner || !adressesTrouvees) {
+            adressesTrouvees = [NSMutableArray array];
+            vm_address_t addr = 0; vm_size_t size = 0;
+            while (true) {
+                vm_region_basic_info_data_64_t info;
+                mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+                mach_port_t obj;
+                if (vm_region_64(task, &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &obj) != KERN_SUCCESS) break;
+                if ((info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE) && size > 0 && size <= 64*1024*1024) {
+                    uint8_t *buf = (uint8_t *)malloc(size);
+                    if (buf) {
+                        vm_size_t read = 0;
+                        if (vm_read_overwrite(task, addr, size, (vm_address_t)buf, &read) == KERN_SUCCESS) {
+                            for (vm_size_t i = 0; i + 2 <= read; i += 2) {
+                                if (*(int16_t *)(buf + i) == cible) {
+                                    [adressesTrouvees addObject:@(addr + i)];
+                                    if (adressesTrouvees.count >= 50000) break;
+                                }
+                            }
+                        }
+                        free(buf);
+                    }
+                }
+                addr += size;
+                if (adressesTrouvees.count >= 50000) break;
+            }
+        } else {
+            NSMutableArray *res = [NSMutableArray array];
+            for (NSNumber *n in adressesTrouvees) {
+                int16_t val = 0; vm_size_t read = 0;
+                if (vm_read_overwrite(task, [n unsignedLongLongValue], 2, (vm_address_t)&val, &read) == KERN_SUCCESS && val == cible) {
+                    [res addObject:n];
+                }
+            }
+            adressesTrouvees = res;
+        }
+    }
+
+    else if (modeScan == 2) { // FLOAT (Décimal)
         float cible = [saisie floatValue];
         if (!affiner || !adressesTrouvees) {
             adressesTrouvees = [NSMutableArray array];
-            vm_address_t addr = 0;
-            vm_size_t size = 0;
+            vm_address_t addr = 0; vm_size_t size = 0;
             while (true) {
                 vm_region_basic_info_data_64_t info;
                 mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
@@ -124,8 +209,7 @@ static void scannerMemoire(NSString *saisie, BOOL affiner) {
         } else {
             NSMutableArray *res = [NSMutableArray array];
             for (NSNumber *n in adressesTrouvees) {
-                float val = 0;
-                vm_size_t read = 0;
+                float val = 0; vm_size_t read = 0;
                 if (vm_read_overwrite(task, [n unsignedLongLongValue], 4, (vm_address_t)&val, &read) == KERN_SUCCESS && fabsf(val - cible) < 0.01f) {
                     [res addObject:n];
                 }
@@ -133,7 +217,7 @@ static void scannerMemoire(NSString *saisie, BOOL affiner) {
             adressesTrouvees = res;
         }
     }
-    else { // TEXTE UTF-8
+    else { // TEXTE UTF-8 (Mode 3)
         const char *cStr = [saisie UTF8String];
         if (!cStr) return;
         size_t len = strlen(cStr);
@@ -142,8 +226,7 @@ static void scannerMemoire(NSString *saisie, BOOL affiner) {
         if (!affiner || !adressesTrouvees) {
             adressesTrouvees = [NSMutableArray array];
             longueurTexteInitial = len;
-            vm_address_t addr = 0;
-            vm_size_t size = 0;
+            vm_address_t addr = 0; vm_size_t size = 0;
             while (true) {
                 vm_region_basic_info_data_64_t info;
                 mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
@@ -183,22 +266,24 @@ static void scannerMemoire(NSString *saisie, BOOL affiner) {
     }
 }
 
-static void ecrireValeursMemoire(void) {
-    if (!adressesTrouvees || adressesTrouvees.count == 0) return;
+static void ecrireUneAdresse(vm_address_t addr) {
     mach_port_t task = mach_task_self();
-    for (NSNumber *n in adressesTrouvees) {
-        vm_address_t addr = [n unsignedLongLongValue];
-        if (modeScan == 0) {
-            vm_write(task, addr, (vm_offset_t)&valeurFreezeInt, sizeof(int32_t));
-        } else if (modeScan == 1) {
-            vm_write(task, addr, (vm_offset_t)&valeurFreezeFloat, sizeof(float));
-        }
+    if (modeScan == 0) {
+        vm_write(task, addr, (vm_offset_t)&valeurFreezeInt, sizeof(int32_t));
+    } else if (modeScan == 1) {
+        vm_write(task, addr, (vm_offset_t)&valeurFreezeInt16, sizeof(int16_t));
+    } else if (modeScan == 2) {
+        vm_write(task, addr, (vm_offset_t)&valeurFreezeFloat, sizeof(float));
     }
 }
 
-// ==========================================
-// 3. REMPLACEMENT D'IMAGES À L'ÉCRAN
-// ==========================================
+static void ecrireToutesAdresses(void) {
+    if (!adressesTrouvees || adressesTrouvees.count == 0) return;
+    for (NSNumber *n in adressesTrouvees) {
+        ecrireUneAdresse([n unsignedLongLongValue]);
+    }
+}
+
 static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
     for (UIView *sub in vue.subviews) {
         if ([sub isKindOfClass:[UIImageView class]]) {
@@ -211,9 +296,9 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
     }
 }
 // ==========================================
-// 4. CONTRÔLEUR DU SUPER MENU (INTERFACE)
+// 4. CONTRÔLEUR PRINCIPAL & LISTE DES ADRESSES
 // ==========================================
-@interface SuperModController : NSObject <UINavigationControllerDelegate, UIImagePickerControllerDelegate>
+@interface SuperModController : NSObject <UINavigationControllerDelegate, UIImagePickerControllerDelegate, UITableViewDataSource, UITableViewDelegate>
 + (instancetype)shared;
 - (void)setupUI;
 @end
@@ -238,23 +323,98 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
     return nil;
 }
 
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (!adressesTrouvees) return 0;
+    return MIN(adressesTrouvees.count, 150);
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"AddrCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"AddrCell"];
+        cell.backgroundColor = [UIColor colorWithWhite:0.12 alpha:1.0];
+        cell.textLabel.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightBold];
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:10];
+        cell.detailTextLabel.textColor = [UIColor lightGrayColor];
+    }
+
+    vm_address_t addr = [adressesTrouvees[indexPath.row] unsignedLongLongValue];
+    cell.textLabel.textColor = couleurThemeActuel();
+    cell.textLabel.text = [NSString stringWithFormat:@"#%ld  0x%llX", (long)(indexPath.row + 1), (unsigned long long)addr];
+
+    mach_port_t task = mach_task_self();
+    vm_size_t read = 0;
+    if (modeScan == 0) {
+        int32_t v = 0;
+        vm_read_overwrite(task, addr, 4, (vm_address_t)&v, &read);
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"Int32 actuel : %d  (Appuyer pour modifier)", v];
+    } else if (modeScan == 1) {
+        int16_t v = 0;
+        vm_read_overwrite(task, addr, 2, (vm_address_t)&v, &read);
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"Int16 actuel : %d  (Appuyer pour modifier)", v];
+    } else if (modeScan == 2) {
+        float v = 0;
+        vm_read_overwrite(task, addr, 4, (vm_address_t)&v, &read);
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"Float actuel : %.2f  (Appuyer pour modifier)", v];
+    } else {
+        char buf[32] = {0};
+        size_t l = MIN(longueurTexteInitial, 31);
+        vm_read_overwrite(task, addr, l, (vm_address_t)buf, &read);
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"Texte : %s", buf];
+    }
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (champValeur.text.length == 0) {
+        labelStatut.text = @"Entrez d'abord la nouvelle valeur en haut !";
+        return;
+    }
+
+    vm_address_t addr = [adressesTrouvees[indexPath.row] unsignedLongLongValue];
+    if (modeScan == 3) {
+        const char *newStr = [champValeur.text UTF8String];
+        size_t newLen = strlen(newStr);
+        if (newLen > longueurTexteInitial) {
+            labelStatut.text = [NSString stringWithFormat:@"Max %lu lettres !", (unsigned long)longueurTexteInitial];
+            return;
+        }
+        uint8_t *buf = (uint8_t *)calloc(longueurTexteInitial, 1);
+        memcpy(buf, newStr, newLen);
+        vm_write(mach_task_self(), addr, (vm_offset_t)buf, (mach_msg_type_number_t)longueurTexteInitial);
+        free(buf);
+    } else {
+        valeurFreezeInt = [champValeur.text intValue];
+        valeurFreezeInt16 = (int16_t)[champValeur.text intValue];
+        valeurFreezeFloat = [champValeur.text floatValue];
+        ecrireUneAdresse(addr);
+    }
+
+    [tableAdresses reloadData];
+    labelStatut.text = [NSString stringWithFormat:@"Adresse 0x%llX modifiée !", (unsigned long long)addr];
+}
+
 - (void)setupUI {
     UIWindow *win = [self getKeyWindow];
     if (!win) return;
 
     [NSTimer scheduledTimerWithTimeInterval:0.3 repeats:YES block:^(NSTimer * _Nonnull timer) {
-        if (freezeValues && (modeScan == 0 || modeScan == 1)) {
-            ecrireValeursMemoire();
+        if (freezeValues && modeScan != 3) {
+            ecrireToutesAdresses();
         }
     }];
 
-    UIButton *floatBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    floatBtn.frame = CGRectMake(20, 75, 92, 34);
-    floatBtn.backgroundColor = [UIColor colorWithRed:0.05 green:0.45 blue:0.95 alpha:0.92];
+    UIColor *theme = couleurThemeActuel();
+
+    floatBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    floatBtn.frame = CGRectMake(20, 70, 96, 34);
+    floatBtn.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94];
     floatBtn.layer.cornerRadius = 17;
-    floatBtn.layer.borderWidth = 1.5;
-    floatBtn.layer.borderColor = [UIColor whiteColor].CGColor;
-    [floatBtn setTitle:@"MOD MENU" forState:UIControlStateNormal];
+    floatBtn.layer.borderWidth = 2.0;
+    floatBtn.layer.borderColor = theme.CGColor;
+    [floatBtn setTitle:@"VIP MENU" forState:UIControlStateNormal];
+    [floatBtn setTitleColor:theme forState:UIControlStateNormal];
     floatBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11];
     [floatBtn addTarget:self action:@selector(toggleMenu) forControlEvents:UIControlEventTouchUpInside];
 
@@ -262,57 +422,67 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
     [floatBtn addGestureRecognizer:panBtn];
     [win addSubview:floatBtn];
 
-    menuPanel = [[UIView alloc] initWithFrame:CGRectMake(25, 115, 290, 325)];
-    menuPanel.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.95];
-    menuPanel.layer.cornerRadius = 14;
-    menuPanel.layer.borderWidth = 1.5;
-    menuPanel.layer.borderColor = [UIColor colorWithRed:0.05 green:0.45 blue:0.95 alpha:1.0].CGColor;
+    menuPanel = [[UIView alloc] initWithFrame:CGRectMake(20, 110, 305, 365)];
+    menuPanel.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.96];
+    menuPanel.layer.cornerRadius = 15;
+    menuPanel.layer.borderWidth = 2.0;
+    menuPanel.layer.borderColor = theme.CGColor;
     menuPanel.hidden = YES;
 
     UIPanGestureRecognizer *panMenu = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragView:)];
     [menuPanel addGestureRecognizer:panMenu];
 
-    UILabel *titre = [[UILabel alloc] initWithFrame:CGRectMake(0, 6, 290, 22)];
-    titre.text = @"SUPER MOD MENU v2.0";
-    titre.textColor = [UIColor whiteColor];
-    titre.textAlignment = NSTextAlignmentCenter;
+    UILabel *titre = [[UILabel alloc] initWithFrame:CGRectMake(12, 6, 200, 22)];
+    titre.text = @"SUPER MOD MENU v3.0 VIP";
+    titre.textColor = theme;
+    titre.tag = 999;
     titre.font = [UIFont boldSystemFontOfSize:13];
     [menuPanel addSubview:titre];
 
-    UILabel *lblOpts = [[UILabel alloc] initWithFrame:CGRectMake(12, 32, 266, 18)];
-    lblOpts.text = @"120 FPS              Anti-Pub             Gel (Infini)";
+    btnTheme = [UIButton buttonWithType:UIButtonTypeSystem];
+    btnTheme.frame = CGRectMake(225, 5, 68, 24);
+    btnTheme.backgroundColor = theme;
+    btnTheme.layer.cornerRadius = 6;
+    [btnTheme setTitle:@"Thème" forState:UIControlStateNormal];
+    [btnTheme setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+    btnTheme.titleLabel.font = [UIFont boldSystemFontOfSize:10];
+    [btnTheme addTarget:self action:@selector(changerTheme) forControlEvents:UIControlEventTouchUpInside];
+    [menuPanel addSubview:btnTheme];
+
+    UILabel *lblOpts = [[UILabel alloc] initWithFrame:CGRectMake(14, 34, 277, 16)];
+    lblOpts.text = @"120 FPS                Anti-Pub               Gel (Infini)";
     lblOpts.textColor = [UIColor lightGrayColor];
     lblOpts.font = [UIFont boldSystemFontOfSize:10];
     [menuPanel addSubview:lblOpts];
 
-    UISwitch *swFps = [[UISwitch alloc] initWithFrame:CGRectMake(12, 50, 50, 28)];
+    UISwitch *swFps = [[UISwitch alloc] initWithFrame:CGRectMake(14, 52, 50, 28)];
     swFps.transform = CGAffineTransformMakeScale(0.75, 0.75);
     [swFps addTarget:self action:@selector(toggleFPS:) forControlEvents:UIControlEventValueChanged];
     [menuPanel addSubview:swFps];
 
-    UISwitch *swAds = [[UISwitch alloc] initWithFrame:CGRectMake(112, 50, 50, 28)];
+    UISwitch *swAds = [[UISwitch alloc] initWithFrame:CGRectMake(122, 52, 50, 28)];
     swAds.transform = CGAffineTransformMakeScale(0.75, 0.75);
     [swAds addTarget:self action:@selector(toggleAds:) forControlEvents:UIControlEventValueChanged];
     [menuPanel addSubview:swAds];
 
-    UISwitch *swFreeze = [[UISwitch alloc] initWithFrame:CGRectMake(212, 50, 50, 28)];
+    UISwitch *swFreeze = [[UISwitch alloc] initWithFrame:CGRectMake(228, 52, 50, 28)];
     swFreeze.transform = CGAffineTransformMakeScale(0.75, 0.75);
     [swFreeze addTarget:self action:@selector(toggleFreeze:) forControlEvents:UIControlEventValueChanged];
     [menuPanel addSubview:swFreeze];
 
-    segmentType = [[UISegmentedControl alloc] initWithItems:@[@"Nombre (Int)", @"Décimal (Float)", @"Texte (Nom)"]];
-    segmentType.frame = CGRectMake(12, 86, 266, 26);
+    segmentType = [[UISegmentedControl alloc] initWithItems:@[@"Int32", @"Int16 (GTA)", @"Float", @"Texte"]];
+    segmentType.frame = CGRectMake(12, 86, 281, 26);
     segmentType.selectedSegmentIndex = 0;
-    segmentType.backgroundColor = [UIColor colorWithWhite:0.2 alpha:1.0];
+    segmentType.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1.0];
     [segmentType setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor], NSFontAttributeName: [UIFont boldSystemFontOfSize:10]} forState:UIControlStateNormal];
     [segmentType setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor blackColor], NSFontAttributeName: [UIFont boldSystemFontOfSize:10]} forState:UIControlStateSelected];
     [segmentType addTarget:self action:@selector(changeMode:) forControlEvents:UIControlEventValueChanged];
     [menuPanel addSubview:segmentType];
 
-    champValeur = [[UITextField alloc] initWithFrame:CGRectMake(12, 118, 266, 32)];
+    champValeur = [[UITextField alloc] initWithFrame:CGRectMake(12, 118, 281, 32)];
     champValeur.backgroundColor = [UIColor whiteColor];
     champValeur.textColor = [UIColor blackColor];
-    champValeur.placeholder = @"Entrez la valeur actuelle...";
+    champValeur.placeholder = @"Entrez la valeur ou le nom...";
     champValeur.keyboardType = UIKeyboardTypeNumberPad;
     champValeur.autocorrectionType = UITextAutocorrectionTypeNo;
     champValeur.autocapitalizationType = UITextAutocapitalizationTypeNone;
@@ -326,58 +496,103 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
     champValeur.inputAccessoryView = tb;
     [menuPanel addSubview:champValeur];
 
+    // Ligne 1 : Chercher | Affiner
     UIButton *btnChercher = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnChercher.frame = CGRectMake(12, 156, 128, 32);
-    btnChercher.backgroundColor = [UIColor colorWithRed:0.1 green:0.5 blue:0.9 alpha:1.0];
+    btnChercher.frame = CGRectMake(12, 156, 136, 30);
+    btnChercher.backgroundColor = [UIColor colorWithRed:0.1 green:0.48 blue:0.88 alpha:1.0];
     btnChercher.layer.cornerRadius = 7;
     [btnChercher setTitle:@"1. Chercher" forState:UIControlStateNormal];
     [btnChercher setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btnChercher.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    btnChercher.titleLabel.font = [UIFont boldSystemFontOfSize:11];
     [btnChercher addTarget:self action:@selector(actionChercher) forControlEvents:UIControlEventTouchUpInside];
     [menuPanel addSubview:btnChercher];
 
     UIButton *btnAffiner = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnAffiner.frame = CGRectMake(150, 156, 128, 32);
-    btnAffiner.backgroundColor = [UIColor colorWithRed:0.9 green:0.55 blue:0.1 alpha:1.0];
+    btnAffiner.frame = CGRectMake(157, 156, 136, 30);
+    btnAffiner.backgroundColor = [UIColor colorWithRed:0.88 green:0.52 blue:0.08 alpha:1.0];
     btnAffiner.layer.cornerRadius = 7;
     [btnAffiner setTitle:@"2. Affiner" forState:UIControlStateNormal];
     [btnAffiner setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btnAffiner.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    btnAffiner.titleLabel.font = [UIFont boldSystemFontOfSize:11];
     [btnAffiner addTarget:self action:@selector(actionAffiner) forControlEvents:UIControlEventTouchUpInside];
     [menuPanel addSubview:btnAffiner];
 
+    // Ligne 2 : Modifier Tout | Voir Adresses
     UIButton *btnModifier = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnModifier.frame = CGRectMake(12, 194, 266, 34);
-    btnModifier.backgroundColor = [UIColor colorWithRed:0.15 green:0.75 blue:0.3 alpha:1.0];
+    btnModifier.frame = CGRectMake(12, 192, 165, 32);
+    btnModifier.backgroundColor = [UIColor colorWithRed:0.14 green:0.72 blue:0.32 alpha:1.0];
     btnModifier.layer.cornerRadius = 7;
-    [btnModifier setTitle:@"3. Modifier les résultats" forState:UIControlStateNormal];
+    [btnModifier setTitle:@"3. Modifier Tout" forState:UIControlStateNormal];
     [btnModifier setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btnModifier.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    btnModifier.titleLabel.font = [UIFont boldSystemFontOfSize:11];
     [btnModifier addTarget:self action:@selector(actionModifier) forControlEvents:UIControlEventTouchUpInside];
     [menuPanel addSubview:btnModifier];
 
+    UIButton *btnVoirAddr = [UIButton buttonWithType:UIButtonTypeSystem];
+    btnVoirAddr.frame = CGRectMake(183, 192, 110, 32);
+    btnVoirAddr.backgroundColor = [UIColor colorWithWhite:0.22 alpha:1.0];
+    btnVoirAddr.layer.cornerRadius = 7;
+    [btnVoirAddr setTitle:@"Voir Adresses" forState:UIControlStateNormal];
+    [btnVoirAddr setTitleColor:theme forState:UIControlStateNormal];
+    btnVoirAddr.tag = 998;
+    btnVoirAddr.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+    [btnVoirAddr addTarget:self action:@selector(toggleListeAdresses) forControlEvents:UIControlEventTouchUpInside];
+    [menuPanel addSubview:btnVoirAddr];
+
+    // Ligne 3 : Auto-Essence/Vie | Codes GTA
+    UIButton *btnAuto = [UIButton buttonWithType:UIButtonTypeSystem];
+    btnAuto.frame = CGRectMake(12, 230, 165, 30);
+    btnAuto.backgroundColor = [UIColor colorWithRed:0.85 green:0.35 blue:0.15 alpha:1.0];
+    btnAuto.layer.cornerRadius = 7;
+    [btnAuto setTitle:@"Auto-Essence / Vie" forState:UIControlStateNormal];
+    [btnAuto setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    btnAuto.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+    [btnAuto addTarget:self action:@selector(actionAutoInfini) forControlEvents:UIControlEventTouchUpInside];
+    [menuPanel addSubview:btnAuto];
+
+    UIButton *btnGTA = [UIButton buttonWithType:UIButtonTypeSystem];
+    btnGTA.frame = CGRectMake(183, 230, 110, 30);
+    btnGTA.backgroundColor = [UIColor colorWithRed:0.35 green:0.25 blue:0.75 alpha:1.0];
+    btnGTA.layer.cornerRadius = 7;
+    [btnGTA setTitle:@"Codes GTA" forState:UIControlStateNormal];
+    [btnGTA setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    btnGTA.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+    [btnGTA addTarget:self action:@selector(togglePanneauGTA) forControlEvents:UIControlEventTouchUpInside];
+    [menuPanel addSubview:btnGTA];
+
+    // Ligne 4 : Image (Galerie) | Save | RAZ
     UIButton *btnImage = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnImage.frame = CGRectMake(12, 234, 180, 30);
-    btnImage.backgroundColor = [UIColor colorWithRed:0.55 green:0.25 blue:0.85 alpha:1.0];
+    btnImage.frame = CGRectMake(12, 266, 155, 30);
+    btnImage.backgroundColor = [UIColor colorWithRed:0.55 green:0.22 blue:0.82 alpha:1.0];
     btnImage.layer.cornerRadius = 7;
-    [btnImage setTitle:@"Changer Image (Galerie)" forState:UIControlStateNormal];
+    [btnImage setTitle:@"Image (Galerie)" forState:UIControlStateNormal];
     [btnImage setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     btnImage.titleLabel.font = [UIFont boldSystemFontOfSize:11];
     [btnImage addTarget:self action:@selector(choisirImageGalerie) forControlEvents:UIControlEventTouchUpInside];
     [menuPanel addSubview:btnImage];
 
+    UIButton *btnSave = [UIButton buttonWithType:UIButtonTypeSystem];
+    btnSave.frame = CGRectMake(173, 266, 58, 30);
+    btnSave.backgroundColor = [UIColor colorWithRed:0.08 green:0.62 blue:0.62 alpha:1.0];
+    btnSave.layer.cornerRadius = 7;
+    [btnSave setTitle:@"Save" forState:UIControlStateNormal];
+    [btnSave setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    btnSave.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+    [btnSave addTarget:self action:@selector(actionSauvegarder) forControlEvents:UIControlEventTouchUpInside];
+    [menuPanel addSubview:btnSave];
+
     UIButton *btnReset = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnReset.frame = CGRectMake(198, 234, 80, 30);
-    btnReset.backgroundColor = [UIColor colorWithRed:0.8 green:0.2 blue:0.2 alpha:1.0];
+    btnReset.frame = CGRectMake(236, 266, 57, 30);
+    btnReset.backgroundColor = [UIColor colorWithRed:0.82 green:0.18 blue:0.22 alpha:1.0];
     btnReset.layer.cornerRadius = 7;
-    [btnReset setTitle:@"Reset" forState:UIControlStateNormal];
+    [btnReset setTitle:@"RAZ" forState:UIControlStateNormal];
     [btnReset setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     btnReset.titleLabel.font = [UIFont boldSystemFontOfSize:11];
     [btnReset addTarget:self action:@selector(actionReset) forControlEvents:UIControlEventTouchUpInside];
     [menuPanel addSubview:btnReset];
 
-    labelStatut = [[UILabel alloc] initWithFrame:CGRectMake(12, 270, 266, 45)];
-    labelStatut.text = @"Prêt. Choisissez Nombre, Décimal ou Texte.";
+    labelStatut = [[UILabel alloc] initWithFrame:CGRectMake(12, 302, 281, 52)];
+    labelStatut.text = @"VIP v3.0 prêt. Choisissez un mode.";
     labelStatut.textColor = [UIColor lightGrayColor];
     labelStatut.textAlignment = NSTextAlignmentCenter;
     labelStatut.numberOfLines = 2;
@@ -385,6 +600,75 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
     [menuPanel addSubview:labelStatut];
 
     [win addSubview:menuPanel];
+
+    // Panneau secondaire 1 : Liste des adresses
+    listePanel = [[UIView alloc] initWithFrame:CGRectMake(35, 115, 290, 290)];
+    listePanel.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.97];
+    listePanel.layer.cornerRadius = 12;
+    listePanel.layer.borderWidth = 1.5;
+    listePanel.layer.borderColor = theme.CGColor;
+    listePanel.hidden = YES;
+
+    UILabel *lblListe = [[UILabel alloc] initWithFrame:CGRectMake(10, 6, 210, 24)];
+    lblListe.text = @"Adresses Trouvées (Cliquez 1)";
+    lblListe.textColor = [UIColor whiteColor];
+    lblListe.font = [UIFont boldSystemFontOfSize:11];
+    [listePanel addSubview:lblListe];
+
+    UIButton *btnFermerListe = [UIButton buttonWithType:UIButtonTypeSystem];
+    btnFermerListe.frame = CGRectMake(230, 5, 52, 24);
+    [btnFermerListe setTitle:@"Fermer" forState:UIControlStateNormal];
+    [btnFermerListe setTitleColor:[UIColor systemRedColor] forState:UIControlStateNormal];
+    btnFermerListe.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+    [btnFermerListe addTarget:self action:@selector(toggleListeAdresses) forControlEvents:UIControlEventTouchUpInside];
+    [listePanel addSubview:btnFermerListe];
+
+    tableAdresses = [[UITableView alloc] initWithFrame:CGRectMake(6, 34, 278, 248) style:UITableViewStylePlain];
+    tableAdresses.backgroundColor = [UIColor colorWithWhite:0.1 alpha:1.0];
+    tableAdresses.dataSource = self;
+    tableAdresses.delegate = self;
+    tableAdresses.rowHeight = 40;
+    [listePanel addSubview:tableAdresses];
+    [win addSubview:listePanel];
+
+    // Panneau secondaire 2 : Codes GTA
+    gtaPanel = [[UIView alloc] initWithFrame:CGRectMake(40, 120, 280, 240)];
+    gtaPanel.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.97];
+    gtaPanel.layer.cornerRadius = 12;
+    gtaPanel.layer.borderWidth = 1.5;
+    gtaPanel.layer.borderColor = theme.CGColor;
+    gtaPanel.hidden = YES;
+
+    UILabel *lblGTA = [[UILabel alloc] initWithFrame:CGRectMake(12, 6, 190, 24)];
+    lblGTA.text = @"CODES DE TRICHE GTA";
+    lblGTA.textColor = [UIColor whiteColor];
+    lblGTA.font = [UIFont boldSystemFontOfSize:12];
+    [gtaPanel addSubview:lblGTA];
+
+    UIButton *btnFermerGTA = [UIButton buttonWithType:UIButtonTypeSystem];
+    btnFermerGTA.frame = CGRectMake(218, 5, 54, 24);
+    [btnFermerGTA setTitle:@"Fermer" forState:UIControlStateNormal];
+    [btnFermerGTA setTitleColor:[UIColor systemRedColor] forState:UIControlStateNormal];
+    btnFermerGTA.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+    [btnFermerGTA addTarget:self action:@selector(togglePanneauGTA) forControlEvents:UIControlEventTouchUpInside];
+    [gtaPanel addSubview:btnFermerGTA];
+
+    NSArray *codesGTA = @[@"HESOYAM", @"ASNAEB", @"JUMPJET", @"UZUMYMW", @"AEZAKMI", @"BAGUVIX"];
+    NSArray *titresGTA = @[@"HESOYAM (Vie/Armure/$)", @"ASNAEB (0 Étoile)", @"JUMPJET (Avion Chasse)", @"UZUMYMW (Armes Pro)", @"AEZAKMI (Jamais Recherché)", @"BAGUVIX (Vie Infinie)"];
+
+    for (NSInteger i = 0; i < codesGTA.count; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.frame = CGRectMake(12, 36 + (i * 32), 256, 27);
+        b.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1.0];
+        b.layer.cornerRadius = 6;
+        b.tag = i;
+        [b setTitle:titresGTA[i] forState:UIControlStateNormal];
+        [b setTitleColor:theme forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+        [b addTarget:self action:@selector(executerCodeGTA:) forControlEvents:UIControlEventTouchUpInside];
+        [gtaPanel addSubview:b];
+    }
+    [win addSubview:gtaPanel];
 }
 - (void)dragView:(UIPanGestureRecognizer *)pan {
     UIView *sv = pan.view.superview;
@@ -396,6 +680,49 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
 - (void)toggleMenu {
     [champValeur resignFirstResponder];
     menuPanel.hidden = !menuPanel.hidden;
+    if (menuPanel.hidden) {
+        listePanel.hidden = YES;
+        gtaPanel.hidden = YES;
+    }
+}
+
+- (void)toggleListeAdresses {
+    listePanel.hidden = !listePanel.hidden;
+    if (!listePanel.hidden) {
+        gtaPanel.hidden = YES;
+        [tableAdresses reloadData];
+    }
+}
+
+- (void)togglePanneauGTA {
+    gtaPanel.hidden = !gtaPanel.hidden;
+    if (!gtaPanel.hidden) {
+        listePanel.hidden = YES;
+    }
+}
+
+- (void)changerTheme {
+    indexTheme = (indexTheme + 1) % 4;
+    UIColor *theme = couleurThemeActuel();
+    floatBtn.layer.borderColor = theme.CGColor;
+    [floatBtn setTitleColor:theme forState:UIControlStateNormal];
+    menuPanel.layer.borderColor = theme.CGColor;
+    listePanel.layer.borderColor = theme.CGColor;
+    gtaPanel.layer.borderColor = theme.CGColor;
+    btnTheme.backgroundColor = theme;
+
+    UILabel *titre = (UILabel *)[menuPanel viewWithTag:999];
+    if (titre) titre.textColor = theme;
+    UIButton *btnVoir = (UIButton *)[menuPanel viewWithTag:998];
+    if (btnVoir) [btnVoir setTitleColor:theme forState:UIControlStateNormal];
+
+    for (UIView *sub in gtaPanel.subviews) {
+        if ([sub isKindOfClass:[UIButton class]] && sub.frame.origin.y > 30) {
+            [(UIButton *)sub setTitleColor:theme forState:UIControlStateNormal];
+        }
+    }
+    [tableAdresses reloadData];
+    labelStatut.text = @"Thème de couleur mis à jour !";
 }
 
 - (void)toggleFPS:(UISwitch *)s { turboFPS = s.isOn; }
@@ -409,16 +736,20 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
     modeScan = s.selectedSegmentIndex;
     if (modeScan == 0) {
         champValeur.keyboardType = UIKeyboardTypeNumberPad;
-        champValeur.placeholder = @"Ex: 98306 ou 203...";
-        labelStatut.text = @"Mode Nombre entier (Int32).";
+        champValeur.placeholder = @"Ex: 98306 (Int32)...";
+        labelStatut.text = @"Mode Int32 (Argent, Pièces, Scores).";
     } else if (modeScan == 1) {
+        champValeur.keyboardType = UIKeyboardTypeNumberPad;
+        champValeur.placeholder = @"Ex: 12 (Munitions GTA)...";
+        labelStatut.text = @"Mode Int16 (Max 30000 - Spécial GTA).";
+    } else if (modeScan == 2) {
         champValeur.keyboardType = UIKeyboardTypeDecimalPad;
-        champValeur.placeholder = @"Ex: 382.5 ou 1.5...";
-        labelStatut.text = @"Mode Décimal (Float).";
+        champValeur.placeholder = @"Ex: 100.0 ou 1.5...";
+        labelStatut.text = @"Mode Float (Essence, Vie, Distance).";
     } else {
         champValeur.keyboardType = UIKeyboardTypeDefault;
-        champValeur.placeholder = @"Ex: MOON ou Nom joueur...";
-        labelStatut.text = @"Mode Texte (respecter majuscules).";
+        champValeur.placeholder = @"Ex: FAMILY CAR ou Nom...";
+        labelStatut.text = @"Mode Texte (Respecter majuscules).";
     }
     [champValeur reloadInputViews];
 }
@@ -428,7 +759,16 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
     longueurTexteInitial = 0;
     freezeValues = NO;
     champValeur.text = @"";
-    labelStatut.text = @"Scan réinitialisé.";
+    [tableAdresses reloadData];
+    labelStatut.text = @"Scan et Gel réinitialisés.";
+}
+
+- (void)actionSauvegarder {
+    [champValeur resignFirstResponder];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [[NSNotificationCenter defaultCenter] postNotificationName:UIApplicationWillResignActiveNotification object:[UIApplication sharedApplication]];
+    [[NSNotificationCenter defaultCenter] postNotificationName:UIApplicationDidBecomeActiveNotification object:[UIApplication sharedApplication]];
+    labelStatut.text = @"Sauvegarde forcée sur le disque !";
 }
 
 - (void)actionChercher {
@@ -439,6 +779,7 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         scannerMemoire(s, NO);
         dispatch_async(dispatch_get_main_queue(), ^{
+            [tableAdresses reloadData];
             labelStatut.text = [NSString stringWithFormat:@"Trouvé : %lu adresses", (unsigned long)adressesTrouvees.count];
         });
     });
@@ -451,6 +792,7 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         scannerMemoire(s, YES);
         dispatch_async(dispatch_get_main_queue(), ^{
+            [tableAdresses reloadData];
             labelStatut.text = [NSString stringWithFormat:@"Restant : %lu adresses", (unsigned long)adressesTrouvees.count];
         });
     });
@@ -460,11 +802,11 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
     [champValeur resignFirstResponder];
     if (champValeur.text.length == 0 || adressesTrouvees.count == 0) return;
     if (adressesTrouvees.count > 40) {
-        labelStatut.text = @"Trop de résultats (>40) ! Affinez.";
+        labelStatut.text = @"Trop de résultats (>40) ! Utilisez Voir Adresses.";
         return;
     }
 
-    if (modeScan == 2) {
+    if (modeScan == 3) {
         const char *newStr = [champValeur.text UTF8String];
         if (!newStr) return;
         size_t newLen = strlen(newStr);
@@ -483,10 +825,89 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
         labelStatut.text = [NSString stringWithFormat:@"Texte modifié (%lu) !", (unsigned long)adressesTrouvees.count];
     } else {
         valeurFreezeInt = [champValeur.text intValue];
+        valeurFreezeInt16 = (int16_t)[champValeur.text intValue];
         valeurFreezeFloat = [champValeur.text floatValue];
-        ecrireValeursMemoire();
+        ecrireToutesAdresses();
+        [tableAdresses reloadData];
         labelStatut.text = [NSString stringWithFormat:@"Modifié en %@ !", champValeur.text];
     }
+}
+
+- (void)actionAutoInfini {
+    labelStatut.text = @"Roulez/Jouez ! Analyse jauge (2.5s)...";
+    modeScan = 2;
+    segmentType.selectedSegmentIndex = 2;
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        mach_port_t task = mach_task_self();
+        NSMutableArray *candidats = [NSMutableArray array];
+        NSMutableArray *valeursInit = [NSMutableArray array];
+
+        vm_address_t addr = 0; vm_size_t size = 0;
+        while (true) {
+            vm_region_basic_info_data_64_t info;
+            mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t obj;
+            if (vm_region_64(task, &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &obj) != KERN_SUCCESS) break;
+            if ((info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE) && size > 0 && size <= 64*1024*1024) {
+                uint8_t *buf = (uint8_t *)malloc(size);
+                if (buf) {
+                    vm_size_t read = 0;
+                    if (vm_read_overwrite(task, addr, size, (vm_address_t)buf, &read) == KERN_SUCCESS) {
+                        for (vm_size_t i = 0; i + 4 <= read; i += 4) {
+                            float val = *(float *)(buf + i);
+                            if ((val > 0.1f && val <= 1.0f) || (val > 10.0f && val <= 100.0f)) {
+                                [candidats addObject:@(addr + i)];
+                                [valeursInit addObject:@(val)];
+                                if (candidats.count >= 60000) break;
+                            }
+                        }
+                    }
+                    free(buf);
+                }
+            }
+            addr += size;
+            if (candidats.count >= 60000) break;
+        }
+
+        [NSThread sleepForTimeInterval:2.5];
+
+        NSMutableArray *trouvees = [NSMutableArray array];
+        for (NSUInteger idx = 0; idx < candidats.count; idx++) {
+            vm_address_t a = [candidats[idx] unsignedLongLongValue];
+            float oldV = [valeursInit[idx] floatValue];
+            float newV = 0; vm_size_t read = 0;
+            if (vm_read_overwrite(task, a, 4, (vm_address_t)&newV, &read) == KERN_SUCCESS) {
+                if (newV > 0.0f && newV < oldV && (oldV - newV) < 25.0f) {
+                    [trouvees addObject:@(a)];
+                }
+            }
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            adressesTrouvees = trouvees;
+            [tableAdresses reloadData];
+            if (trouvees.count > 0 && trouvees.count <= 80) {
+                valeurFreezeFloat = 100.0f;
+                freezeValues = YES;
+                ecrireToutesAdresses();
+                labelStatut.text = [NSString stringWithFormat:@"Auto-Infini actif sur %lu jauges !", (unsigned long)trouvees.count];
+            } else {
+                labelStatut.text = [NSString stringWithFormat:@"%lu jauges détectées. Réessayez en mouvement.", (unsigned long)trouvees.count];
+            }
+        });
+    });
+}
+
+- (void)executerCodeGTA:(UIButton *)sender {
+    NSArray *codesGTA = @[@"HESOYAM", @"ASNAEB", @"JUMPJET", @"UZUMYMW", @"AEZAKMI", @"BAGUVIX"];
+    if (sender.tag < 0 || sender.tag >= codesGTA.count) return;
+    NSString *code = codesGTA[sender.tag];
+
+    UIWindow *win = [self getKeyWindow];
+    if (win) injecterFrappeClavier(win, code);
+    [UIPasteboard generalPasteboard].string = code;
+    labelStatut.text = [NSString stringWithFormat:@"Code %@ envoyé (et copié) !", code];
 }
 
 - (void)choisirImageGalerie {
@@ -505,10 +926,9 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
     [picker dismissViewControllerAnimated:YES completion:^{
         menuPanel.hidden = NO;
         if (img) {
-            imagePersonnalisee = img;
             UIWindow *win = [self getKeyWindow];
             remplacerImagesDansVue(win, img);
-            labelStatut.text = @"Image appliquée à l'interface !";
+            labelStatut.text = @"Image appliquée !";
         }
     }];
 }
@@ -525,7 +945,7 @@ static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
 // 5. POINT D'ENTRÉE PRINCIPAL
 // ==========================================
 __attribute__((constructor))
-static void initSuperModMenu() {
+static void initSuperModMenuVIP() {
     Class dlClass = objc_getClass("CADisplayLink");
     Method m1 = class_getInstanceMethod(dlClass, sel_registerName("setPreferredFramesPerSecond:"));
     if (m1) {
@@ -540,7 +960,15 @@ static void initSuperModMenu() {
         method_setImplementation(m2, (IMP)custom_presentViewController);
     }
 
+    Class viewClass = objc_getClass("UIView");
+    Method m3 = class_getInstanceMethod(viewClass, sel_registerName("didAddSubview:"));
+    if (m3) {
+        orig_didAddSubview = (void (*)(id, SEL, UIView *))method_getImplementation(m3);
+        method_setImplementation(m3, (IMP)custom_didAddSubview);
+    }
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [[SuperModController shared] setupUI];
     });
 }
+
