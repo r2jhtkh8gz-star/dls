@@ -1,153 +1,106 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <OpenGLES/ES2/gl.h>
-#import <OpenGLES/ES2/glext.h>
 #import <OpenGLES/ES3/gl.h>
-#import <OpenGLES/ES3/glext.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Photos/Photos.h>
+#import <ImageIO/ImageIO.h>
+#import <Metal/Metal.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
 #import <stdlib.h>
 #import <unistd.h>
 
-// Sécurité de compilation : garantit que GL_BGRA est toujours reconnu par le compilateur
 #ifndef GL_BGRA
 #define GL_BGRA 0x80E1
 #endif
 
-// Macro officielle Apple pour intercepter les fonctions C / OpenGL sans jailbreak
 #define DYLD_INTERPOSE(_replacement, _replacee) \
    __attribute__((used)) static struct { const void* replacement; const void* replacee; } _interpose_##_replacee \
    __attribute__ ((section ("__DATA,__interpose"))) = { (const void*)(unsigned long)&_replacement, (const void*)(unsigned long)&_replacee };
 
-// ============================================================================
-// VARIABLES GLOBALES D'ÉTAT (PARTAGÉES ENTRE LES 6 BLOCS)
-// ============================================================================
-static BOOL g_moteurPret = NO;              // Devient YES après 5 secondes (Safe Boot)
-static BOOL g_extractionActive = YES;       // Active/désactive la capture des textures 3D
-static BOOL g_remplacementActif = YES;      // Active/désactive l'injection des textures modifiées
-static BOOL g_bouclierExitActif = YES;      // Empêche le jeu de quitter tout seul (Anti-Tamper)
-static BOOL g_exportGalerieAuto = NO;       // Envoi automatique vers Photos (désactivé par défaut pour ne pas saturer la galerie)
+// Variables globales
+static BOOL g_moteurPret = YES;
+static BOOL g_extractionActive = YES;
+static BOOL g_remplacementActif = YES;
+static BOOL g_bouclierExitActif = NO;
 
 static NSInteger g_compteurTextures = 0;
-static NSString *g_derniereTextureSelectionnee = nil; // Mémorise la texture choisie pour l'import depuis la Galerie
-
+static NSString *g_derniereTextureSelectionnee = nil;
 static NSMutableSet *g_texturesTraitees = nil;
 static NSMutableArray *g_listeTexturesNoms = nil;
 static dispatch_queue_t g_queuePack = nil;
 
-// ============================================================================
-// GESTION DES DOSSIERS LIVECONTAINER (CRÉATION AUTOMATIQUE SÉCURISÉE)
-// ============================================================================
+// Dossiers LiveContainer
 static NSString *DossierDocumentsBase(void) {
     return [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
 }
 
-// 1. Dossier où toutes les images 3D extraites sont sauvegardées en PNG
 static NSString *ObtenirDossierExtrait(void) {
     NSString *chemin = [DossierDocumentsBase() stringByAppendingPathComponent:@"DLS_3D_Extrait"];
     [[NSFileManager defaultManager] createDirectoryAtPath:chemin withIntermediateDirectories:YES attributes:nil error:nil];
     return chemin;
 }
 
-// 2. Archive unique non chiffrée (ouvrable en renommant .pack en .tar)
 static NSString *ObtenirCheminNouveauPack(void) {
     return [DossierDocumentsBase() stringByAppendingPathComponent:@"nouveau_models.pack"];
 }
 
-// 3. Dossier où tu places tes images modifiées pour les voir en 3D dans le jeu
 static NSString *ObtenirDossierMod(void) {
     NSString *chemin = [DossierDocumentsBase() stringByAppendingPathComponent:@"DLS_3D_Mod"];
     [[NSFileManager defaultManager] createDirectoryAtPath:chemin withIntermediateDirectories:YES attributes:nil error:nil];
     return chemin;
 }
 
-// 4. Catalogue visuel HTML pour voir les noms et tailles des textures sur téléphone
 static NSString *ObtenirCheminGalerieHTML(void) {
     return [ObtenirDossierExtrait() stringByAppendingPathComponent:@"galerie_3D.html"];
 }
 
-// ============================================================================
-// BOUCLIER ANTI-FERMETURE (EMPÊCHE LE JEU DE QUITTER TOUT SEUL)
-// ============================================================================
+// Bouclier Anti-Fermeture
 void bouclier_exit(int status) {
-    if (g_moteurPret && g_bouclierExitActif && status != 0) {
-        NSLog(@"[MOD 3D] Fermeture forcee exit(%d) bloquee par le bouclier.", status);
-        return;
-    }
+    if (g_bouclierExitActif && status != 0) return;
     _exit(status);
 }
-
-void bouclier_abort(void) {
-    if (g_moteurPret && g_bouclierExitActif) {
-        NSLog(@"[MOD 3D] Fermeture forcee abort() bloquee par le bouclier.");
-        return;
-    }
-    _exit(1);
-}
-
 DYLD_INTERPOSE(bouclier_exit, exit)
-DYLD_INTERPOSE(bouclier_abort, abort)
-
 // ============================================================================
-// BLOC 2 : MOTEUR D'ARCHIVE (NOUVEAU_MODELS.PACK) & CATALOGUE VISUEL HTML
+// BLOC 2 / 4 : ARCHIVE (.PACK), CATALOGUE HTML & GALERIE PHOTOS FORCÉE (PHPICKER)
 // ============================================================================
 
-// Met à jour la page galerie_3D.html pour visualiser toutes les textures sur téléphone
 static void MettreAJourGalerieHTML(void) {
     if (!g_listeTexturesNoms || g_listeTexturesNoms.count == 0) return;
-
     NSMutableString *html = [NSMutableString stringWithString:
-        @"<!DOCTYPE html><html lang='fr'><head><meta charset='UTF-8'>"
-        "<meta name='viewport' content='width=device-width, initial-scale=1.0'>"
-        "<title>Galerie Textures 3D</title>"
-        "<style>"
-        "body{background:#121212;color:#fff;font-family:-apple-system,sans-serif;margin:12px;}"
-        "h2{color:#00e676;font-size:18px;margin-bottom:4px;}"
-        "p{color:#aaa;font-size:12px;margin-top:0;}"
+        @"<!DOCTYPE html><html lang='fr'><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1.0'>"
+        "<style>body{background:#121212;color:#fff;font-family:-apple-system,sans-serif;margin:12px;}h2{color:#00e676;font-size:18px;}"
         ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px;}"
         ".card{background:#1e1e1e;border:1px solid #333;border-radius:10px;padding:8px;text-align:center;}"
         ".card img{width:100%;height:110px;object-fit:contain;background:#000;border-radius:6px;}"
-        ".name{font-size:10px;color:#00e676;word-break:break-all;margin-top:6px;font-weight:bold;}"
-        "</style></head><body>"
-        "<h2>Textures 3D Extraites</h2>"
-        "<p>Copiez le nom exact de l'image pour la remplacer dans DLS_3D_Mod</p>"
-        "<div class='grid'>"
+        ".name{font-size:10px;color:#00e676;word-break:break-all;margin-top:6px;font-weight:bold;}</style></head><body>"
+        "<h2>Textures 3D Extraites</h2><div class='grid'>"
     ];
-
-    NSArray *copieListe = [g_listeTexturesNoms copy];
-    for (NSString *nom in copieListe) {
+    for (NSString *nom in [g_listeTexturesNoms copy]) {
         [html appendFormat:@"<div class='card'><img src='%@' loading='lazy'><div class='name'>%@</div></div>", nom, nom];
     }
-
     [html appendString:@"</div></body></html>"];
     [html writeToFile:ObtenirCheminGalerieHTML() atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
-// Ajoute silencieusement chaque fichier extrait dans Documents/DLS_3D_Extrait ET dans nouveau_models.pack
 static void EnregistrerDansNouveauPack(NSString *nomFichier, NSData *donneesPNG) {
     if (!donneesPNG || donneesPNG.length == 0) return;
+    if (!g_queuePack) g_queuePack = dispatch_queue_create("com.mod3d.packbuilder", DISPATCH_QUEUE_SERIAL);
 
     dispatch_async(g_queuePack, ^{
         if (!g_texturesTraitees) g_texturesTraitees = [NSMutableSet set];
         if (!g_listeTexturesNoms) g_listeTexturesNoms = [NSMutableArray array];
+        if ([g_texturesTraitees containsObject:nomFichier]) return;
 
-        if ([g_texturesTraitees containsObject:nomFichier]) {
-            return;
-        }
         [g_texturesTraitees addObject:nomFichier];
         [g_listeTexturesNoms addObject:nomFichier];
 
-        // 1. Sauvegarde en PNG clair dans Documents/DLS_3D_Extrait
         NSString *cheminPNG = [ObtenirDossierExtrait() stringByAppendingPathComponent:nomFichier];
         [donneesPNG writeToFile:cheminPNG atomically:YES];
 
-        // 2. Empaquetage dans l'archive non chiffrée Documents/nouveau_models.pack (format TAR)
-        uint8_t header[512];
-        memset(header, 0, 512);
-
-        const char *cName = [nomFichier UTF8String];
-        strncpy((char *)header, cName, 99);
+        uint8_t header[512] = {0};
+        strncpy((char *)header, [nomFichier UTF8String], 99);
         snprintf((char *)(header + 100), 8, "%07o", 0644);
         snprintf((char *)(header + 108), 8, "%07o", 0);
         snprintf((char *)(header + 116), 8, "%07o", 0);
@@ -155,11 +108,8 @@ static void EnregistrerDansNouveauPack(NSString *nomFichier, NSData *donneesPNG)
         snprintf((char *)(header + 136), 12, "%011lo", (unsigned long)[[NSDate date] timeIntervalSince1970]);
         memset(header + 148, ' ', 8);
         header[156] = '0';
-
         unsigned int checksum = 0;
-        for (int i = 0; i < 512; i++) {
-            checksum += header[i];
-        }
+        for (int i = 0; i < 512; i++) checksum += header[i];
         snprintf((char *)(header + 148), 7, "%06o", checksum);
         header[155] = ' ';
 
@@ -167,65 +117,46 @@ static void EnregistrerDansNouveauPack(NSString *nomFichier, NSData *donneesPNG)
         if (![[NSFileManager defaultManager] fileExistsAtPath:packPath]) {
             [[NSData data] writeToFile:packPath atomically:YES];
         }
-
         NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:packPath];
         if (handle) {
             [handle seekToEndOfFile];
             [handle writeData:[NSData dataWithBytes:header length:512]];
             [handle writeData:donneesPNG];
-
-            size_t paddingLen = (512 - (donneesPNG.length % 512)) % 512;
-            if (paddingLen > 0) {
-                uint8_t padding[512] = {0};
-                [handle writeData:[NSData dataWithBytes:padding length:paddingLen]];
+            size_t pad = (512 - (donneesPNG.length % 512)) % 512;
+            if (pad > 0) {
+                uint8_t z[512] = {0};
+                [handle writeData:[NSData dataWithBytes:z length:pad]];
             }
             [handle closeFile];
         }
-
         g_compteurTextures++;
-
-        // 3. Met à jour la page galerie_3D.html toutes les 5 textures pour économiser la batterie
-        if (g_compteurTextures % 5 == 0 || g_compteurTextures == 1) {
-            MettreAJourGalerieHTML();
-        }
+        if (g_compteurTextures % 3 == 0 || g_compteurTextures == 1) MettreAJourGalerieHTML();
     });
 }
 
-// Convertit les pixels bruts OpenGL (RGBA ou BGRA) en PNG propre en arrière-plan
-static void ConvertirPixelsEnPNG(GLsizei width, GLsizei height, GLenum format, const GLvoid *pixels, NSString *nomFichier) {
-    size_t tailleOctets = (size_t)width * (size_t)height * 4;
-    NSData *copiePixels = [NSData dataWithBytes:pixels length:tailleOctets];
-    BOOL estBGRA = (format == GL_BGRA);
+static void ConvertirPixelsEnPNG(size_t width, size_t height, BOOL estBGRA, const void *pixels, size_t bytesPerRow, NSString *nomFichier) {
+    if (!pixels || width < 64 || height < 64) return;
+    size_t rowBytes = bytesPerRow > 0 ? bytesPerRow : (width * 4);
+    size_t taille = rowBytes * height;
+    NSData *copie = [NSData dataWithBytes:pixels length:taille];
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
-        CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
-        CGBitmapInfo bitmapInfo = estBGRA 
-            ? (kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst) 
-            : (kCGBitmapByteOrderDefault | kCGImageAlphaPremultipliedLast);
-
-        CGContextRef context = CGBitmapContextCreate((void *)copiePixels.bytes, width, height, 8, width * 4, colorSpace, bitmapInfo);
-        
-        if (context) {
-            CGImageRef cgImage = CGBitmapContextCreateImage(context);
-            if (cgImage) {
-                UIImage *image = [UIImage imageWithCGImage:cgImage];
-                NSData *pngData = UIImagePNGRepresentation(image);
-                if (pngData) {
-                    EnregistrerDansNouveauPack(nomFichier, pngData);
-                }
-                CGImageRelease(cgImage);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGBitmapInfo info = estBGRA ? (kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst) : (kCGBitmapByteOrderDefault | kCGImageAlphaPremultipliedLast);
+        CGContextRef ctx = CGBitmapContextCreate((void *)copie.bytes, width, height, 8, rowBytes, cs, info);
+        if (ctx) {
+            CGImageRef cgImg = CGBitmapContextCreateImage(ctx);
+            if (cgImg) {
+                NSData *png = UIImagePNGRepresentation([UIImage imageWithCGImage:cgImg]);
+                if (png) EnregistrerDansNouveauPack(nomFichier, png);
+                CGImageRelease(cgImg);
             }
-            CGContextRelease(context);
+            CGContextRelease(ctx);
         }
-        CGColorSpaceRelease(colorSpace);
+        CGColorSpaceRelease(cs);
     });
 }
 
-// ============================================================================
-// BLOC 3 : PONT DIRECT AVEC LA GALERIE PHOTOS IPHONE (EXPORT & IMPORT)
-// ============================================================================
-
-// 1. Sauvegarde toutes les images extraites dans l'application Photos de l'iPhone
 static void ExporterToutVersGaleriePhotos(void) {
     NSString *dossier = ObtenirDossierExtrait();
     NSArray *fichiers = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dossier error:nil];
@@ -235,8 +166,7 @@ static void ExporterToutVersGaleriePhotos(void) {
         if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) {
             for (NSString *nom in fichiers) {
                 if ([nom.lowercaseString hasSuffix:@".png"]) {
-                    NSString *chemin = [dossier stringByAppendingPathComponent:nom];
-                    UIImage *img = [UIImage imageWithContentsOfFile:chemin];
+                    UIImage *img = [UIImage imageWithContentsOfFile:[dossier stringByAppendingPathComponent:nom]];
                     if (img) {
                         [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
                             [PHAssetChangeRequest creationRequestForAssetFromImage:img];
@@ -248,201 +178,210 @@ static void ExporterToutVersGaleriePhotos(void) {
     }];
 }
 
-// 2. Contrôleur pour choisir une image retouchée depuis ta Galerie Photos
-@interface SelecteurGalerie3D : NSObject <UIImagePickerControllerDelegate, UINavigationControllerDelegate>
+// Sélecteur moderne PHPicker forcé sur notre propre fenêtre Overlay
+@interface SelecteurGalerie3D : NSObject <PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 + (instancetype)partage;
-- (void)ouvrirGaleriePourTexture:(NSString *)nomCible;
+- (void)ouvrirGalerieForcéeDepuisVC:(UIViewController *)vc pourTexture:(NSString *)nomCible;
+- (void)ouvrirExplorateurDepuisVC:(UIViewController *)vc;
 @end
 
 @implementation SelecteurGalerie3D
 
 + (instancetype)partage {
-    static SelecteurGalerie3D *instance = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        instance = [[SelecteurGalerie3D alloc] init];
-    });
-    return instance;
+    static SelecteurGalerie3D *inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [[SelecteurGalerie3D alloc] init]; });
+    return inst;
 }
 
-- (void)ouvrirGaleriePourTexture:(NSString *)nomCible {
-    if (!nomCible || nomCible.length == 0) return;
+- (void)ouvrirGalerieForcéeDepuisVC:(UIViewController *)vc pourTexture:(NSString *)nomCible {
+    if (!vc || nomCible.length == 0) return;
     g_derniereTextureSelectionnee = [nomCible copy];
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        UIViewController *rootVC = nil;
-        for (UIWindowScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if (scene.activationState == UISceneActivationStateForegroundActive) {
-                for (UIWindow *w in scene.windows) {
-                    if (w.isKeyWindow && w.rootViewController) {
-                        rootVC = w.rootViewController;
-                        break;
-                    }
-                }
-            }
-        }
-        if (!rootVC) return;
+        PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
+        config.selectionLimit = 1;
+        config.filter = [PHPickerFilter imagesFilter];
 
-        while (rootVC.presentedViewController) {
-            rootVC = rootVC.presentedViewController;
-        }
-
-        UIImagePickerController *picker = [[UIImagePickerController alloc] init];
-        picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
+        PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:config];
         picker.delegate = self;
-        picker.allowsEditing = NO;
-        [rootVC presentViewController:picker animated:YES completion:nil];
+        picker.modalPresentationStyle = UIModalPresentationFullScreen;
+        [vc presentViewController:picker animated:YES completion:nil];
     });
 }
 
-- (void)imagePickerController:(UIImagePickerController *)picker didFinishPickingMediaWithInfo:(NSDictionary<UIImagePickerControllerInfoKey, id> *)info {
-    UIImage *imageChoisie = info[UIImagePickerControllerOriginalImage];
-    if (imageChoisie && g_derniereTextureSelectionnee) {
-        NSData *pngData = UIImagePNGRepresentation(imageChoisie);
-        if (pngData) {
-            NSString *cheminDestination = [ObtenirDossierMod() stringByAppendingPathComponent:g_derniereTextureSelectionnee];
-            [pngData writeToFile:cheminDestination atomically:YES];
-        }
-    }
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
     [picker dismissViewControllerAnimated:YES completion:nil];
+    PHPickerResult *res = results.firstObject;
+    if (!res || !g_derniereTextureSelectionnee) return;
+
+    if ([res.itemProvider canLoadObjectOfClass:[UIImage class]]) {
+        [res.itemProvider loadObjectOfClass:[UIImage class] completionHandler:^(__kindof id<NSItemProviderReading> _Nullable object, NSError * _Nullable error) {
+            UIImage *img = (UIImage *)object;
+            if (img) {
+                NSData *png = UIImagePNGRepresentation(img);
+                if (png) {
+                    NSString *dest = [ObtenirDossierMod() stringByAppendingPathComponent:g_derniereTextureSelectionnee];
+                    [png writeToFile:dest atomically:YES];
+                }
+            }
+        }];
+    }
 }
 
-- (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
-    [picker dismissViewControllerAnimated:YES completion:nil];
+- (void)ouvrirExplorateurDepuisVC:(UIViewController *)vc {
+    if (!vc) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIDocumentPickerViewController *docPicker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData, UTTypeImage] asCopy:YES];
+        docPicker.delegate = self;
+        docPicker.modalPresentationStyle = UIModalPresentationFormSheet;
+        [vc presentViewController:docPicker animated:YES completion:nil];
+    });
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+    NSString *nom = [url lastPathComponent];
+    NSString *cible = [nom.lowercaseString hasSuffix:@".pack"] ? DossierDocumentsBase() : ObtenirDossierMod();
+    NSString *dest = [cible stringByAppendingPathComponent:nom];
+    [[NSFileManager defaultManager] removeItemAtPath:dest error:nil];
+    [[NSFileManager defaultManager] copyItemAtURL:url toURL:[NSURL fileURLWithPath:dest] error:nil];
 }
 
 @end
-
 // ============================================================================
-// BLOC 4 : MOTEUR 3D OPENGL ES (CAPTURE + AUTO-RESIZE + REMPLACEMENT UIKIT)
+// BLOC 3 / 4 : MOTEUR 3D UNIVERSEL (UNITY IMAGEIO + APPLE METAL + OPENGL ES)
 // ============================================================================
 
-// Génère un identifiant unique et stable pour chaque texture 3D
-static NSString *CalculerNomTexture(GLsizei width, GLsizei height, const GLvoid *pixels) {
-    uint32_t signature = 2166136261u;
-    const uint8_t *bytes = (const uint8_t *)pixels;
-    size_t totalBytes = (size_t)width * (size_t)height * 4;
+static NSString *CalculerNomTexture(size_t width, size_t height, const void *pixels, size_t totalBytes) {
+    uint32_t sig = 2166136261u;
+    const uint8_t *b = (const uint8_t *)pixels;
     size_t pas = totalBytes > 1024 ? (totalBytes / 256) : 4;
-
     for (size_t i = 0; i < totalBytes; i += pas) {
-        signature ^= bytes[i];
-        signature *= 16777619u;
+        sig ^= b[i];
+        sig *= 16777619u;
     }
-    return [NSString stringWithFormat:@"tex_%dx%d_%u.png", width, height, signature];
+    return [NSString stringWithFormat:@"tex_%zux%zu_%u.png", width, height, sig];
 }
 
-// Redimensionne automatiquement ton image modifiée (Auto-Resize) pour éviter tout crash OpenGL
-static void *PreparerPixelsModifies(NSString *cheminMod, GLsizei width, GLsizei height, GLenum format) {
+// Redimensionne automatiquement ton image modifiée aux dimensions exactes du jeu (Auto-Resize)
+static void *PreparerPixelsModifies(NSString *cheminMod, size_t width, size_t height, BOOL estBGRA, size_t bytesPerRow) {
     UIImage *imgMod = [UIImage imageWithContentsOfFile:cheminMod];
     if (!imgMod || !imgMod.CGImage) return NULL;
 
-    size_t tailleOctets = (size_t)width * (size_t)height * 4;
-    void *bufferPixels = calloc(tailleOctets, 1);
-    if (!bufferPixels) return NULL;
+    size_t rowBytes = bytesPerRow > 0 ? bytesPerRow : (width * 4);
+    void *buf = calloc(rowBytes * height, 1);
+    if (!buf) return NULL;
 
-    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
-    BOOL estBGRA = (format == GL_BGRA);
-    CGBitmapInfo bitmapInfo = estBGRA
-        ? (kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst)
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGBitmapInfo info = estBGRA 
+        ? (kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst) 
         : (kCGBitmapByteOrderDefault | kCGImageAlphaPremultipliedLast);
 
-    CGContextRef context = CGBitmapContextCreate(bufferPixels, width, height, 8, width * 4, colorSpace, bitmapInfo);
-    if (context) {
-        CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
-        CGContextDrawImage(context, CGRectMake(0, 0, width, height), imgMod.CGImage);
-        CGContextRelease(context);
+    CGContextRef ctx = CGBitmapContextCreate(buf, width, height, 8, rowBytes, cs, info);
+    if (ctx) {
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), imgMod.CGImage);
+        CGContextRelease(ctx);
     } else {
-        free(bufferPixels);
-        bufferPixels = NULL;
+        free(buf);
+        buf = NULL;
     }
-    CGColorSpaceRelease(colorSpace);
-    return bufferPixels;
+    CGColorSpaceRelease(cs);
+    return buf;
 }
 
-// 1. Hook principal : glTexImage2D (textures complètes)
-void mod3d_glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *pixels) {
-    if (g_moteurPret && pixels != NULL && level == 0 && (format == GL_RGBA || format == GL_BGRA) && type == GL_UNSIGNED_BYTE && width >= 64 && height >= 64) {
-        NSString *nomTexture = CalculerNomTexture(width, height, pixels);
+// 1. Hook ImageIO (Décodeur d'images Unity / UIKit / WebP / PNG)
+CGImageRef mod3d_CGImageSourceCreateImageAtIndex(CGImageSourceRef isrc, size_t index, CFDictionaryRef options) {
+    CGImageRef orig = CGImageSourceCreateImageAtIndex(isrc, index, options);
+    if (!orig) return NULL;
 
-        // A. Remplacement en direct si activé
+    size_t w = CGImageGetWidth(orig);
+    size_t h = CGImageGetHeight(orig);
+
+    if (g_moteurPret && w >= 64 && h >= 64) {
+        NSString *nom = [NSString stringWithFormat:@"unity_%zux%zu_%zu.png", w, h, (w * 31 + h * 17 + index)];
         if (g_remplacementActif) {
-            NSString *cheminMod = [ObtenirDossierMod() stringByAppendingPathComponent:nomTexture];
+            NSString *cheminMod = [ObtenirDossierMod() stringByAppendingPathComponent:nom];
             if ([[NSFileManager defaultManager] fileExistsAtPath:cheminMod]) {
-                void *nouveauxPixels = PreparerPixelsModifies(cheminMod, width, height, format);
-                if (nouveauxPixels) {
-                    glTexImage2D(target, level, internalformat, width, height, border, format, type, nouveauxPixels);
-                    free(nouveauxPixels);
+                UIImage *imgMod = [UIImage imageWithContentsOfFile:cheminMod];
+                if (imgMod && imgMod.CGImage) {
+                    CGImageRelease(orig);
+                    return CGImageRetain(imgMod.CGImage);
+                }
+            }
+        }
+        if (g_extractionActive) {
+            NSData *png = UIImagePNGRepresentation([UIImage imageWithCGImage:orig]);
+            if (png) EnregistrerDansNouveauPack(nom, png);
+        }
+    }
+    return orig;
+}
+DYLD_INTERPOSE(mod3d_CGImageSourceCreateImageAtIndex, CGImageSourceCreateImageAtIndex)
+
+// 2. Hook OpenGL ES (DLS 2019, GTA San Andreas, etc.)
+void mod3d_glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *pixels) {
+    if (g_moteurPret && pixels && level == 0 && (format == GL_RGBA || format == GL_BGRA) && type == GL_UNSIGNED_BYTE && width >= 64 && height >= 64) {
+        NSString *nom = CalculerNomTexture(width, height, pixels, (size_t)width * height * 4);
+        BOOL estBGRA = (format == GL_BGRA);
+
+        if (g_remplacementActif) {
+            NSString *cheminMod = [ObtenirDossierMod() stringByAppendingPathComponent:nom];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:cheminMod]) {
+                void *buf = PreparerPixelsModifies(cheminMod, width, height, estBGRA, width * 4);
+                if (buf) {
+                    glTexImage2D(target, level, internalformat, width, height, border, format, type, buf);
+                    free(buf);
                     return;
                 }
             }
         }
-
-        // B. Extraction silencieuse vers nouveau_models.pack si activée
         if (g_extractionActive) {
-            ConvertirPixelsEnPNG(width, height, format, pixels, nomTexture);
+            ConvertirPixelsEnPNG(width, height, estBGRA, pixels, width * 4, nom);
         }
     }
-
     glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
 }
+DYLD_INTERPOSE(mod3d_glTexImage2D, glTexImage2D)
 
-// 2. Hook secondaire : glTexSubImage2D (textures mises à jour dynamiquement en match)
-void mod3d_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels) {
-    if (g_moteurPret && pixels != NULL && level == 0 && (format == GL_RGBA || format == GL_BGRA) && type == GL_UNSIGNED_BYTE && width >= 64 && height >= 64) {
-        NSString *nomTexture = CalculerNomTexture(width, height, pixels);
+// 3. Hook Apple Metal (Subway Surfers, Unity Metal, jeux iOS modernes)
+static IMP orig_mtlReplaceRegion = NULL;
+static void mod3d_mtlReplaceRegion(id self, SEL _cmd, MTLRegion region, NSUInteger level, const void *pixelBytes, NSUInteger bytesPerRow) {
+    if (g_moteurPret && pixelBytes && level == 0 && region.size.width >= 64 && region.size.height >= 64 && bytesPerRow >= region.size.width * 4) {
+        size_t w = region.size.width;
+        size_t h = region.size.height;
+        NSString *nom = CalculerNomTexture(w, h, pixelBytes, bytesPerRow * h);
 
         if (g_remplacementActif) {
-            NSString *cheminMod = [ObtenirDossierMod() stringByAppendingPathComponent:nomTexture];
+            NSString *cheminMod = [ObtenirDossierMod() stringByAppendingPathComponent:nom];
             if ([[NSFileManager defaultManager] fileExistsAtPath:cheminMod]) {
-                void *nouveauxPixels = PreparerPixelsModifies(cheminMod, width, height, format);
-                if (nouveauxPixels) {
-                    glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, nouveauxPixels);
-                    free(nouveauxPixels);
+                void *buf = PreparerPixelsModifies(cheminMod, w, h, YES, bytesPerRow);
+                if (buf) {
+                    ((void (*)(id, SEL, MTLRegion, NSUInteger, const void *, NSUInteger))orig_mtlReplaceRegion)(self, _cmd, region, level, buf, bytesPerRow);
+                    free(buf);
                     return;
                 }
             }
         }
-
         if (g_extractionActive) {
-            ConvertirPixelsEnPNG(width, height, format, pixels, nomTexture);
+            ConvertirPixelsEnPNG(w, h, YES, pixelBytes, bytesPerRow, nom);
         }
     }
-
-    glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
+    ((void (*)(id, SEL, MTLRegion, NSUInteger, const void *, NSUInteger))orig_mtlReplaceRegion)(self, _cmd, region, level, pixelBytes, bytesPerRow);
 }
 
-DYLD_INTERPOSE(mod3d_glTexImage2D, glTexImage2D)
-DYLD_INTERPOSE(mod3d_glTexSubImage2D, glTexSubImage2D)
-
-// 3. Hook Interface 2D (UIImage) pour changer aussi les logos et icônes du menu
-@implementation UIImage (Mod3DInterface)
-+ (UIImage *)mod3d_imageNamed:(NSString *)name {
-    if (g_moteurPret && g_remplacementActif && name.length > 0) {
-        NSString *nomFichier = [name hasSuffix:@".png"] ? name : [name stringByAppendingString:@".png"];
-        NSString *cheminMod = [ObtenirDossierMod() stringByAppendingPathComponent:nomFichier];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:cheminMod]) {
-            UIImage *imgCustom = [UIImage imageWithContentsOfFile:cheminMod];
-            if (imgCustom) return imgCustom;
-        }
-    }
-    return [self mod3d_imageNamed:name];
-}
-@end
 // ============================================================================
-// BLOC 5 : INTERFACE FLOTTANTE NON-BLOQUANTE (APPARAÎTRE / DISPARAÎTRE)
+// BLOC 4A / 3 : FENÊTRE NON-BLOQUANTE & BULLE FLOTTANTE
 // ============================================================================
 
-// Fenêtre transparente qui laisse passer tous les clics vers le jeu en dehors du menu
 @interface FenetrePassthrough3D : UIWindow
 @end
-
 @implementation FenetrePassthrough3D
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    UIView *hitView = [super hitTest:point withEvent:event];
-    if (hitView == self || hitView == self.rootViewController.view) {
-        return nil; // Laisse passer le toucher vers le jeu !
-    }
-    return hitView;
+    UIView *v = [super hitTest:point withEvent:event];
+    return (v == self || v == self.rootViewController.view) ? nil : v;
 }
 @end
 
@@ -451,8 +390,6 @@ DYLD_INTERPOSE(mod3d_glTexSubImage2D, glTexSubImage2D)
 @property (nonatomic, strong) UIButton *bulleFlottante;
 @property (nonatomic, strong) UIView *panneauMenu;
 @property (nonatomic, strong) UILabel *labelCompteur;
-@property (nonatomic, strong) UISwitch *switchExtraction;
-@property (nonatomic, strong) UISwitch *switchRemplacement;
 @property (nonatomic, strong) NSTimer *timerMiseAJour;
 + (instancetype)partage;
 - (void)construireInterface;
@@ -461,30 +398,26 @@ DYLD_INTERPOSE(mod3d_glTexSubImage2D, glTexSubImage2D)
 @implementation GestionnaireMenu3D
 
 + (instancetype)partage {
-    static GestionnaireMenu3D *instance = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        instance = [[GestionnaireMenu3D alloc] init];
-    });
-    return instance;
+    static GestionnaireMenu3D *inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [[GestionnaireMenu3D alloc] init]; });
+    return inst;
 }
 
 - (void)construireInterface {
     if (self.fenetreOverlay) return;
 
     UIWindowScene *sceneActive = nil;
-    for (UIWindowScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (scene.activationState == UISceneActivationStateForegroundActive) {
-            sceneActive = scene;
+    for (UIWindowScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (s.activationState == UISceneActivationStateForegroundActive) {
+            sceneActive = s;
             break;
         }
     }
 
-    if (sceneActive) {
-        self.fenetreOverlay = [[FenetrePassthrough3D alloc] initWithWindowScene:sceneActive];
-    } else {
-        self.fenetreOverlay = [[FenetrePassthrough3D alloc] initWithFrame:[UIScreen mainScreen].bounds];
-    }
+    self.fenetreOverlay = sceneActive 
+        ? [[FenetrePassthrough3D alloc] initWithWindowScene:sceneActive] 
+        : [[FenetrePassthrough3D alloc] initWithFrame:[UIScreen mainScreen].bounds];
 
     self.fenetreOverlay.windowLevel = UIWindowLevelAlert + 100;
     self.fenetreOverlay.backgroundColor = [UIColor clearColor];
@@ -493,7 +426,6 @@ DYLD_INTERPOSE(mod3d_glTexSubImage2D, glTexSubImage2D)
     self.fenetreOverlay.rootViewController = vc;
     self.fenetreOverlay.hidden = NO;
 
-    // 1. Bulle flottante déplaçable au doigt
     self.bulleFlottante = [UIButton buttonWithType:UIButtonTypeCustom];
     self.bulleFlottante.frame = CGRectMake(20, 60, 52, 52);
     self.bulleFlottante.backgroundColor = [UIColor colorWithRed:0.08 green:0.08 blue:0.10 alpha:0.90];
@@ -504,26 +436,21 @@ DYLD_INTERPOSE(mod3d_glTexSubImage2D, glTexSubImage2D)
     [self.bulleFlottante setTitleColor:[UIColor colorWithRed:0.0 green:0.90 blue:0.46 alpha:1.0] forState:UIControlStateNormal];
     self.bulleFlottante.titleLabel.font = [UIFont boldSystemFontOfSize:16];
     [self.bulleFlottante addTarget:self action:@selector(basculerPanneau) forControlEvents:UIControlEventTouchUpInside];
-
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(deplacerBulle:)];
-    [self.bulleFlottante addGestureRecognizer:pan];
+    [self.bulleFlottante addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(deplacerBulle:)]];
     [vc.view addSubview:self.bulleFlottante];
 
-    // 2. Geste secret (Triple-tap à 3 doigts sur le jeu) pour faire apparaître/disparaître la bulle
-    UITapGestureRecognizer *tripleTap3Doigts = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(basculerVisibiliteBulle)];
-    tripleTap3Doigts.numberOfTapsRequired = 3;
-    tripleTap3Doigts.numberOfTouchesRequired = 3;
-    tripleTap3Doigts.cancelsTouchesInView = NO; // Ne bloque pas le jeu
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindow *fenetreJeu = [UIApplication sharedApplication].windows.firstObject;
-        [fenetreJeu addGestureRecognizer:tripleTap3Doigts];
-    });
-
-    // 3. Panneau de contrôle compact (Carbon Black)
-    CGFloat largeurMenu = 280;
-    CGFloat hauteurMenu = 350;
-    CGRect ecran = [UIScreen mainScreen].bounds;
-    self.panneauMenu = [[UIView alloc] initWithFrame:CGRectMake((ecran.size.width - largeurMenu)/2, (ecran.size.height - hauteurMenu)/2, largeurMenu, hauteurMenu)];
+    UITapGestureRecognizer *tripleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(basculerVisibiliteBulle)];
+    tripleTap.numberOfTapsRequired = 3;
+    tripleTap.numberOfTouchesRequired = 3;
+    tripleTap.cancelsTouchesInView = NO;
+    UIWindow *fenetreJeu = sceneActive ? sceneActive.windows.firstObject : nil;
+    [fenetreJeu addGestureRecognizer:tripleTap];
+    // ========================================================================
+    // BLOC 4B / 3 : PANNEAU DE CONTRÔLE & BOUTONS GALERIE / PACK
+    // ========================================================================
+    CGFloat w = 280, h = 395;
+    CGRect scr = [UIScreen mainScreen].bounds;
+    self.panneauMenu = [[UIView alloc] initWithFrame:CGRectMake((scr.size.width - w)/2, (scr.size.height - h)/2, w, h)];
     self.panneauMenu.backgroundColor = [UIColor colorWithRed:0.09 green:0.09 blue:0.11 alpha:0.95];
     self.panneauMenu.layer.cornerRadius = 16;
     self.panneauMenu.layer.borderWidth = 1.5;
@@ -531,178 +458,45 @@ DYLD_INTERPOSE(mod3d_glTexSubImage2D, glTexSubImage2D)
     self.panneauMenu.hidden = YES;
     [vc.view addSubview:self.panneauMenu];
 
-    // Titre & Bouton Fermer (X)
     UILabel *titre = [[UILabel alloc] initWithFrame:CGRectMake(15, 12, 200, 24)];
     titre.text = @"MOD 3D & PACK STUDIO";
     titre.textColor = [UIColor colorWithRed:0.0 green:0.90 blue:0.46 alpha:1.0];
     titre.font = [UIFont boldSystemFontOfSize:14];
     [self.panneauMenu addSubview:titre];
 
-    UIButton *btnFermer = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnFermer.frame = CGRectMake(largeurMenu - 40, 10, 28, 28);
-    [btnFermer setTitle:@"✕" forState:UIControlStateNormal];
-    [btnFermer setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btnFermer.titleLabel.font = [UIFont boldSystemFontOfSize:16];
-    [btnFermer addTarget:self action:@selector(basculerPanneau) forControlEvents:UIControlEventTouchUpInside];
-    [self.panneauMenu addSubview:btnFermer];
+    UIButton *btnX = [UIButton buttonWithType:UIButtonTypeSystem];
+    btnX.frame = CGRectMake(w - 40, 10, 28, 28);
+    [btnX setTitle:@"✕" forState:UIControlStateNormal];
+    [btnX setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [btnX addTarget:self action:@selector(basculerPanneau) forControlEvents:UIControlEventTouchUpInside];
+    [self.panneauMenu addSubview:btnX];
 
-    // Compteur en direct
-    self.labelCompteur = [[UILabel alloc] initWithFrame:CGRectMake(15, 40, largeurMenu - 30, 20)];
+    self.labelCompteur = [[UILabel alloc] initWithFrame:CGRectMake(15, 40, w - 30, 20)];
     self.labelCompteur.text = @"Textures 3D extraites : 0";
     self.labelCompteur.textColor = [UIColor lightGrayColor];
     self.labelCompteur.font = [UIFont systemFontOfSize:12];
     [self.panneauMenu addSubview:self.labelCompteur];
 
-    // Switch 1 : Extraction + nouveau_models.pack
-    UILabel *lblExt = [[UILabel alloc] initWithFrame:CGRectMake(15, 72, 180, 24)];
-    lblExt.text = @"Extraction & .pack";
-    lblExt.textColor = [UIColor whiteColor];
-    lblExt.font = [UIFont systemFontOfSize:13];
-    [self.panneauMenu addSubview:lblExt];
+    UILabel *l1 = [[UILabel alloc] initWithFrame:CGRectMake(15, 72, 180, 24)];
+    l1.text = @"Extraction & .pack"; l1.textColor = [UIColor whiteColor]; l1.font = [UIFont systemFontOfSize:13];
+    [self.panneauMenu addSubview:l1];
+    UISwitch *s1 = [[UISwitch alloc] initWithFrame:CGRectMake(w - 65, 68, 50, 30)];
+    s1.on = g_extractionActive; [s1 addTarget:self action:@selector(changerExtraction:) forControlEvents:UIControlEventValueChanged];
+    [self.panneauMenu addSubview:s1];
 
-    self.switchExtraction = [[UISwitch alloc] initWithFrame:CGRectMake(largeurMenu - 65, 68, 50, 30)];
-    self.switchExtraction.on = g_extractionActive;
-    self.switchExtraction.onTintColor = [UIColor colorWithRed:0.0 green:0.80 blue:0.40 alpha:1.0];
-    [self.switchExtraction addTarget:self action:@selector(changerExtraction:) forControlEvents:UIControlEventValueChanged];
-    [self.panneauMenu addSubview:self.switchExtraction];
+    UILabel *l2 = [[UILabel alloc] initWithFrame:CGRectMake(15, 112, 180, 24)];
+    l2.text = @"Activer Mods 3D"; l2.textColor = [UIColor whiteColor]; l2.font = [UIFont systemFontOfSize:13];
+    [self.panneauMenu addSubview:l2];
+    UISwitch *s2 = [[UISwitch alloc] initWithFrame:CGRectMake(w - 65, 108, 50, 30)];
+    s2.on = g_remplacementActif; [s2 addTarget:self action:@selector(changerRemplacement:) forControlEvents:UIControlEventValueChanged];
+    [self.panneauMenu addSubview:s2];
 
-    // Switch 2 : Remplacement 3D en direct
-    UILabel *lblRemp = [[UILabel alloc] initWithFrame:CGRectMake(15, 112, 180, 24)];
-    lblRemp.text = @"Activer Mods 3D";
-    lblRemp.textColor = [UIColor whiteColor];
-    lblRemp.font = [UIFont systemFontOfSize:13];
-    [self.panneauMenu addSubview:lblRemp];
+    [self.panneauMenu addSubview:[self btn:@"Sauvegarder dans Galerie Photos" y:155 c:[UIColor colorWithRed:0.15 green:0.45 blue:0.85 alpha:1.0] a:@selector(actionExporterPhotos)]];
+    [self.panneauMenu addSubview:[self btn:@"Importer image depuis Galerie" y:198 c:[UIColor colorWithRed:0.0 green:0.65 blue:0.35 alpha:1.0] a:@selector(actionImporterDepuisGalerie)]];
+    [self.panneauMenu addSubview:[self btn:@"Charger fichier / .pack modifié" y:241 c:[UIColor colorWithRed:0.55 green:0.20 blue:0.85 alpha:1.0] a:@selector(actionChargerFichierPack)]];
+    [self.panneauMenu addSubview:[self btn:@"Vider le cache d'extraction" y:284 c:[UIColor colorWithRed:0.75 green:0.20 blue:0.20 alpha:1.0] a:@selector(actionViderCache)]];
+    [self.panneauMenu addSubview:[self btn:@"Masquer bulle (3 doigts x3 = revoir)" y:330 c:[UIColor darkGrayColor] a:@selector(basculerVisibiliteBulle)]];
 
-    self.switchRemplacement = [[UISwitch alloc] initWithFrame:CGRectMake(largeurMenu - 65, 108, 50, 30)];
-    self.switchRemplacement.on = g_remplacementActif;
-    self.switchRemplacement.onTintColor = [UIColor colorWithRed:0.0 green:0.80 blue:0.40 alpha:1.0];
-    [self.switchRemplacement addTarget:self action:@selector(changerRemplacement:) forControlEvents:UIControlEventValueChanged];
-    [self.panneauMenu addSubview:self.switchRemplacement];
-
-    // Bouton 1 : Exporter vers Galerie Photos iPhone
-    UIButton *btnExportPhotos = [self creerBoutonAction:@"Sauvegarder dans Galerie Photos" y:155 couleur:[UIColor colorWithRed:0.15 green:0.45 blue:0.85 alpha:1.0] action:@selector(actionExporterPhotos)];
-    [self.panneauMenu addSubview:btnExportPhotos];
-
-    // Bouton 2 : Importer depuis Galerie Photos iPhone
-    UIButton *btnImportPhotos = [self creerBoutonAction:@"Importer image depuis Galerie" y:198 couleur:[UIColor colorWithRed:0.0 green:0.65 blue:0.35 alpha:1.0] action:@selector(actionImporterDepuisGalerie)];
-    [self.panneauMenu addSubview:btnImportPhotos];
-
-    // Bouton 3 : Vider le cache
-    UIButton *btnVider = [self creerBoutonAction:@"Vider le cache d'extraction" y:241 couleur:[UIColor colorWithRed:0.75 green:0.20 blue:0.20 alpha:1.0] action:@selector(actionViderCache)];
-    [self.panneauMenu addSubview:btnVider];
-
-    // Bouton 4 : Masquer complètement la bulle (Triple-tap 3 doigts pour revoir)
-    UIButton *btnMasquer = [self creerBoutonAction:@"Masquer bulle (3 doigts x3 = revoir)" y:288 couleur:[UIColor darkGrayColor] action:@selector(basculerVisibiliteBulle)];
-    [self.panneauMenu addSubview:btnMasquer];
-
-    // Actualisation du compteur toutes les 1.5 secondes
     self.timerMiseAJour = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(actualiserCompteur) userInfo:nil repeats:YES];
-}
 
-- (UIButton *)creerBoutonAction:(NSString *)titre y:(CGFloat)y couleur:(UIColor *)couleur action:(SEL)action {
-    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
-    btn.frame = CGRectMake(15, y, 250, 36);
-    btn.backgroundColor = couleur;
-    btn.layer.cornerRadius = 8;
-    [btn setTitle:titre forState:UIControlStateNormal];
-    [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
-    [btn addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    return btn;
-}
-
-- (void)deplacerBulle:(UIPanGestureRecognizer *)pan {
-    CGPoint translation = [pan translationInView:self.fenetreOverlay.rootViewController.view];
-    CGPoint centre = self.bulleFlottante.center;
-    centre.x += translation.x;
-    centre.y += translation.y;
-    self.bulleFlottante.center = centre;
-    [pan setTranslation:CGPointZero inView:self.fenetreOverlay.rootViewController.view];
-}
-
-- (void)basculerPanneau {
-    self.panneauMenu.hidden = !self.panneauMenu.hidden;
-}
-
-- (void)basculerVisibiliteBulle {
-    BOOL cacher = !self.bulleFlottante.hidden;
-    self.bulleFlottante.hidden = cacher;
-    if (cacher) {
-        self.panneauMenu.hidden = YES;
-    }
-}
-
-- (void)changerExtraction:(UISwitch *)sender {
-    g_extractionActive = sender.isOn;
-}
-
-- (void)changerRemplacement:(UISwitch *)sender {
-    g_remplacementActif = sender.isOn;
-}
-
-- (void)actualiserCompteur {
-    self.labelCompteur.text = [NSString stringWithFormat:@"Textures 3D extraites : %ld", (long)g_compteurTextures];
-}
-
-- (void)actionExporterPhotos {
-    ExporterToutVersGaleriePhotos();
-    self.labelCompteur.text = @"Exportation vers Photos lancee !";
-}
-
-- (void)actionImporterDepuisGalerie {
-    self.panneauMenu.hidden = YES;
-    UIAlertController *alerte = [UIAlertController alertControllerWithTitle:@"Remplacer une texture 3D"
-                                                                   message:@"Entrez le nom exact de la texture (ex: tex_512x512_12345.png) visible dans galerie_3D.html :"
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alerte addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-        textField.placeholder = @"tex_512x512_...png";
-        if (g_listeTexturesNoms.count > 0) {
-            textField.text = [g_listeTexturesNoms lastObject];
-        }
-    }];
-    [alerte addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
-    [alerte addAction:[UIAlertAction actionWithTitle:@"Choisir dans Galerie" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        NSString *nomSaisi = alerte.textFields.firstObject.text;
-        if (nomSaisi.length > 0) {
-            [[SelecteurGalerie3D partage] ouvrirGaleriePourTexture:nomSaisi];
-        }
-    }]];
-    [self.fenetreOverlay.rootViewController presentViewController:alerte animated:YES completion:nil];
-}
-
-- (void)actionViderCache {
-    [[NSFileManager defaultManager] removeItemAtPath:ObtenirDossierExtrait() error:nil];
-    [[NSFileManager defaultManager] removeItemAtPath:ObtenirCheminNouveauPack() error:nil];
-    [g_texturesTraitees removeAllObjects];
-    [g_listeTexturesNoms removeAllObjects];
-    g_compteurTextures = 0;
-    ObtenirDossierExtrait();
-    self.labelCompteur.text = @"Cache vide (0 texture)";
-}
-
-@end
-
-// ============================================================================
-// BLOC 6 : POINT D'ENTRÉE SÉCURISÉ (SAFE BOOT 5 SECONDES) & HOOK UIIMAGE
-// ============================================================================
-
-__attribute__((constructor))
-static void InitialiserMod3DComplet(void) {
-    // 1. Préparation de la file d'attente en arrière-plan et des dossiers LiveContainer
-    g_queuePack = dispatch_queue_create("com.mod3d.packbuilder", DISPATCH_QUEUE_SERIAL);
-    ObtenirDossierExtrait();
-    ObtenirDossierMod();
-
-    // 2. Activation de l'interception des images d'interface (UIImage)
-    Method origImg = class_getClassMethod([UIImage class], @selector(imageNamed:));
-    Method modImg = class_getClassMethod([UIImage class], @selector(mod3d_imageNamed:));
-    if (origImg && modImg) {
-        method_exchangeImplementations(origImg, modImg);
-    }
-
-    // 3. Démarrage différé (Safe Boot de 5 secondes) pour éviter tout crash anti-tamper au lancement
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        g_moteurPret = YES;
-        [[GestionnaireMenu3D partage] construireInterface];
-    });
-}
+     }
