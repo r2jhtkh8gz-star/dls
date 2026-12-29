@@ -4,6 +4,7 @@
 #import <OpenGLES/ES3/gl.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Photos/Photos.h>
+#import <PhotosUI/PhotosUI.h>
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
