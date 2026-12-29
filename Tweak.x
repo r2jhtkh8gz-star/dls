@@ -1,1189 +1,708 @@
-#import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
-#import <mach/mach.h>
+#import <UIKit/UIKit.h>
+#import <OpenGLES/ES2/gl.h>
+#import <OpenGLES/ES2/glext.h>
+#import <OpenGLES/ES3/gl.h>
+#import <OpenGLES/ES3/glext.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <Photos/Photos.h>
 #import <objc/runtime.h>
-#import <string.h>
-#import <math.h>
+#import <stdlib.h>
+#import <unistd.h>
 
-static BOOL turboFPS = NO;
-static BOOL blockAds = NO;
-static BOOL freezeValues = NO;
-static NSInteger modeScan = 0;   // 0 = Int32, 1 = Int16, 2 = Float, 3 = Texte
-static NSInteger indexTheme = 0; // 0 = Or, 1 = Cyan, 2 = Emeraude, 3 = Rouge
+// Sécurité de compilation : garantit que GL_BGRA est toujours reconnu par le compilateur
+#ifndef GL_BGRA
+#define GL_BGRA 0x80E1
+#endif
 
-static NSUInteger longueurTexteInitial = 0;
-static int32_t valeurFreezeInt = 0;
-static int16_t valeurFreezeInt16 = 0;
-static float valeurFreezeFloat = 0.0f;
+// Macro officielle Apple pour intercepter les fonctions C / OpenGL sans jailbreak
+#define DYLD_INTERPOSE(_replacement, _replacee) \
+   __attribute__((used)) static struct { const void* replacement; const void* replacee; } _interpose_##_replacee \
+   __attribute__ ((section ("__DATA,__interpose"))) = { (const void*)(unsigned long)&_replacement, (const void*)(unsigned long)&_replacee };
 
-static UIButton *floatBtn = nil;
-static UIView *menuPanel = nil;
-static UIView *listePanel = nil;
-static UIView *gtaPanel = nil;
-static UITableView *tableAdresses = nil;
-static UISegmentedControl *segmentType = nil;
-static UITextField *champValeur = nil;
-static UILabel *labelStatut = nil;
-static UIButton *btnTheme = nil;
+// ============================================================================
+// VARIABLES GLOBALES D'ÉTAT (PARTAGÉES ENTRE LES 6 BLOCS)
+// ============================================================================
+static BOOL g_moteurPret = NO;              // Devient YES après 5 secondes (Safe Boot)
+static BOOL g_extractionActive = YES;       // Active/désactive la capture des textures 3D
+static BOOL g_remplacementActif = YES;      // Active/désactive l'injection des textures modifiées
+static BOOL g_bouclierExitActif = YES;      // Empêche le jeu de quitter tout seul (Anti-Tamper)
+static BOOL g_exportGalerieAuto = NO;       // Envoi automatique vers Photos (désactivé par défaut pour ne pas saturer la galerie)
 
-static NSMutableArray<NSNumber *> *adressesTrouvees = nil;
+static NSInteger g_compteurTextures = 0;
+static NSString *g_derniereTextureSelectionnee = nil; // Mémorise la texture choisie pour l'import depuis la Galerie
 
-static UIView *loginPanel = nil;
-static UITextField *champCodeVIP = nil;
-static UILabel *labelErreurVIP = nil;
-static UILabel *labelChronoVIP = nil;
-static BOOL licenceActive = NO;
-static BOOL estProprietaire = NO;
+static NSMutableSet *g_texturesTraitees = nil;
+static NSMutableArray *g_listeTexturesNoms = nil;
+static dispatch_queue_t g_queuePack = nil;
 
-static NSTimeInterval dureePourCode(NSString *code) {
-    if ([code isEqualToString:@"Hamid"]) return -1;
-    if ([code isEqualToString:@"Tougoud"]) return 600;
-    if ([code isEqualToString:@"Oumar"]) return 3600;
-    if ([code isEqualToString:@"Hassan"]) return 86400;
-    if ([code isEqualToString:@"Abdoullay"]) return 172800;
-    if ([code isEqualToString:@"Kerim"]) return 2592000;
-    return 0;
+// ============================================================================
+// GESTION DES DOSSIERS LIVECONTAINER (CRÉATION AUTOMATIQUE SÉCURISÉE)
+// ============================================================================
+static NSString *DossierDocumentsBase(void) {
+    return [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
 }
 
-static UIColor *couleurThemeActuel(void) {
-    switch (indexTheme) {
-        case 1: return [UIColor colorWithRed:0.0 green:0.82 blue:0.95 alpha:1.0]; // Cyan Neon
-        case 2: return [UIColor colorWithRed:0.12 green:0.80 blue:0.42 alpha:1.0]; // Emeraude
-        case 3: return [UIColor colorWithRed:0.92 green:0.22 blue:0.25 alpha:1.0]; // Rouge Racing
-        default: return [UIColor colorWithRed:0.95 green:0.75 blue:0.15 alpha:1.0]; // Or VIP
+// 1. Dossier où toutes les images 3D extraites sont sauvegardées en PNG
+static NSString *ObtenirDossierExtrait(void) {
+    NSString *chemin = [DossierDocumentsBase() stringByAppendingPathComponent:@"DLS_3D_Extrait"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:chemin withIntermediateDirectories:YES attributes:nil error:nil];
+    return chemin;
+}
+
+// 2. Archive unique non chiffrée (ouvrable en renommant .pack en .tar)
+static NSString *ObtenirCheminNouveauPack(void) {
+    return [DossierDocumentsBase() stringByAppendingPathComponent:@"nouveau_models.pack"];
+}
+
+// 3. Dossier où tu places tes images modifiées pour les voir en 3D dans le jeu
+static NSString *ObtenirDossierMod(void) {
+    NSString *chemin = [DossierDocumentsBase() stringByAppendingPathComponent:@"DLS_3D_Mod"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:chemin withIntermediateDirectories:YES attributes:nil error:nil];
+    return chemin;
+}
+
+// 4. Catalogue visuel HTML pour voir les noms et tailles des textures sur téléphone
+static NSString *ObtenirCheminGalerieHTML(void) {
+    return [ObtenirDossierExtrait() stringByAppendingPathComponent:@"galerie_3D.html"];
+}
+
+// ============================================================================
+// BOUCLIER ANTI-FERMETURE (EMPÊCHE LE JEU DE QUITTER TOUT SEUL)
+// ============================================================================
+void bouclier_exit(int status) {
+    if (g_moteurPret && g_bouclierExitActif && status != 0) {
+        NSLog(@"[MOD 3D] Fermeture forcee exit(%d) bloquee par le bouclier.", status);
+        return;
     }
-}
-// ==========================================
-// 1. HOOKS : 120 FPS + DOUBLE ANTI-PUB
-// ==========================================
-static void (*orig_setPreferredFramesPerSecond)(id, SEL, NSInteger);
-static void custom_setPreferredFramesPerSecond(id self, SEL _cmd, NSInteger fps) {
-    if (orig_setPreferredFramesPerSecond) {
-        orig_setPreferredFramesPerSecond(self, _cmd, turboFPS ? 120 : fps);
-    }
+    _exit(status);
 }
 
-static void (*orig_presentViewController)(id, SEL, UIViewController *, BOOL, void (^)(void));
-static void custom_presentViewController(id self, SEL _cmd, UIViewController *vc, BOOL flag, void (^completion)(void)) {
-    if (blockAds && vc) {
-        NSString *clsName = NSStringFromClass([vc class]);
-        if ([clsName containsString:@"GAD"] || [clsName containsString:@"AdMob"] ||
-            [clsName containsString:@"UnityAds"] || [clsName containsString:@"UADS"] ||
-            [clsName containsString:@"ALInterstitial"] || [clsName containsString:@"ISAd"]) {
-            if (completion) completion();
+void bouclier_abort(void) {
+    if (g_moteurPret && g_bouclierExitActif) {
+        NSLog(@"[MOD 3D] Fermeture forcee abort() bloquee par le bouclier.");
+        return;
+    }
+    _exit(1);
+}
+
+DYLD_INTERPOSE(bouclier_exit, exit)
+DYLD_INTERPOSE(bouclier_abort, abort)
+
+// ============================================================================
+// BLOC 2 : MOTEUR D'ARCHIVE (NOUVEAU_MODELS.PACK) & CATALOGUE VISUEL HTML
+// ============================================================================
+
+// Met à jour la page galerie_3D.html pour visualiser toutes les textures sur téléphone
+static void MettreAJourGalerieHTML(void) {
+    if (!g_listeTexturesNoms || g_listeTexturesNoms.count == 0) return;
+
+    NSMutableString *html = [NSMutableString stringWithString:
+        @"<!DOCTYPE html><html lang='fr'><head><meta charset='UTF-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1.0'>"
+        "<title>Galerie Textures 3D</title>"
+        "<style>"
+        "body{background:#121212;color:#fff;font-family:-apple-system,sans-serif;margin:12px;}"
+        "h2{color:#00e676;font-size:18px;margin-bottom:4px;}"
+        "p{color:#aaa;font-size:12px;margin-top:0;}"
+        ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px;}"
+        ".card{background:#1e1e1e;border:1px solid #333;border-radius:10px;padding:8px;text-align:center;}"
+        ".card img{width:100%;height:110px;object-fit:contain;background:#000;border-radius:6px;}"
+        ".name{font-size:10px;color:#00e676;word-break:break-all;margin-top:6px;font-weight:bold;}"
+        "</style></head><body>"
+        "<h2>Textures 3D Extraites</h2>"
+        "<p>Copiez le nom exact de l'image pour la remplacer dans DLS_3D_Mod</p>"
+        "<div class='grid'>"
+    ];
+
+    NSArray *copieListe = [g_listeTexturesNoms copy];
+    for (NSString *nom in copieListe) {
+        [html appendFormat:@"<div class='card'><img src='%@' loading='lazy'><div class='name'>%@</div></div>", nom, nom];
+    }
+
+    [html appendString:@"</div></body></html>"];
+    [html writeToFile:ObtenirCheminGalerieHTML() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+// Ajoute silencieusement chaque fichier extrait dans Documents/DLS_3D_Extrait ET dans nouveau_models.pack
+static void EnregistrerDansNouveauPack(NSString *nomFichier, NSData *donneesPNG) {
+    if (!donneesPNG || donneesPNG.length == 0) return;
+
+    dispatch_async(g_queuePack, ^{
+        if (!g_texturesTraitees) g_texturesTraitees = [NSMutableSet set];
+        if (!g_listeTexturesNoms) g_listeTexturesNoms = [NSMutableArray array];
+
+        if ([g_texturesTraitees containsObject:nomFichier]) {
             return;
         }
-    }
-    if (orig_presentViewController) {
-        orig_presentViewController(self, _cmd, vc, flag, completion);
-    }
-}
+        [g_texturesTraitees addObject:nomFichier];
+        [g_listeTexturesNoms addObject:nomFichier];
 
-static void (*orig_didAddSubview)(id, SEL, UIView *);
-static void custom_didAddSubview(id self, SEL _cmd, UIView *subview) {
-    if (orig_didAddSubview) {
-        orig_didAddSubview(self, _cmd, subview);
-    }
-    if (blockAds && subview) {
-        NSString *clsName = NSStringFromClass([subview class]);
-        if ([clsName containsString:@"GADBanner"] || [clsName containsString:@"GADAdView"] ||
-            [clsName containsString:@"ALAdView"] || [clsName containsString:@"MPAdView"] ||
-            [clsName containsString:@"UnityAdsBanner"]) {
-            subview.hidden = YES;
-            subview.alpha = 0.0;
+        // 1. Sauvegarde en PNG clair dans Documents/DLS_3D_Extrait
+        NSString *cheminPNG = [ObtenirDossierExtrait() stringByAppendingPathComponent:nomFichier];
+        [donneesPNG writeToFile:cheminPNG atomically:YES];
+
+        // 2. Empaquetage dans l'archive non chiffrée Documents/nouveau_models.pack (format TAR)
+        uint8_t header[512];
+        memset(header, 0, 512);
+
+        const char *cName = [nomFichier UTF8String];
+        strncpy((char *)header, cName, 99);
+        snprintf((char *)(header + 100), 8, "%07o", 0644);
+        snprintf((char *)(header + 108), 8, "%07o", 0);
+        snprintf((char *)(header + 116), 8, "%07o", 0);
+        snprintf((char *)(header + 124), 12, "%011lo", (unsigned long)donneesPNG.length);
+        snprintf((char *)(header + 136), 12, "%011lo", (unsigned long)[[NSDate date] timeIntervalSince1970]);
+        memset(header + 148, ' ', 8);
+        header[156] = '0';
+
+        unsigned int checksum = 0;
+        for (int i = 0; i < 512; i++) {
+            checksum += header[i];
         }
-    }
-}
+        snprintf((char *)(header + 148), 7, "%06o", checksum);
+        header[155] = ' ';
 
-// ==========================================
-// 2. ENVOI DES CODES DE TRICHE GTA (CLAVIER INTERNE)
-// ==========================================
-static void injecterFrappeClavier(UIView *racine, NSString *code) {
-    for (UIView *sub in racine.subviews) {
-        if ([sub conformsToProtocol:@protocol(UIKeyInput)] && sub != champValeur) {
-            id<UIKeyInput> input = (id<UIKeyInput>)sub;
-            for (NSUInteger i = 0; i < code.length; i++) {
-                NSString *lettre = [code substringWithRange:NSMakeRange(i, 1)];
-                [input insertText:lettre];
+        NSString *packPath = ObtenirCheminNouveauPack();
+        if (![[NSFileManager defaultManager] fileExistsAtPath:packPath]) {
+            [[NSData data] writeToFile:packPath atomically:YES];
+        }
+
+        NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:packPath];
+        if (handle) {
+            [handle seekToEndOfFile];
+            [handle writeData:[NSData dataWithBytes:header length:512]];
+            [handle writeData:donneesPNG];
+
+            size_t paddingLen = (512 - (donneesPNG.length % 512)) % 512;
+            if (paddingLen > 0) {
+                uint8_t padding[512] = {0};
+                [handle writeData:[NSData dataWithBytes:padding length:paddingLen]];
             }
+            [handle closeFile];
         }
-        injecterFrappeClavier(sub, code);
-    }
-}
-// ==========================================
-// 3. SCANNER MÉMOIRE : INT32 & INT16 (GTA)
-// ==========================================
-static void scannerMemoire(NSString *saisie, BOOL affiner) {
-    mach_port_t task = mach_task_self();
 
-    if (modeScan == 0) { // INT32 (4 octets)
-        int32_t cible = [saisie intValue];
-        if (!affiner || !adressesTrouvees) {
-            adressesTrouvees = [NSMutableArray array];
-            vm_address_t addr = 0; vm_size_t size = 0;
-            while (true) {
-                vm_region_basic_info_data_64_t info;
-                mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-                mach_port_t obj;
-                if (vm_region_64(task, &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &obj) != KERN_SUCCESS) break;
-                if ((info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE) && size > 0 && size <= 64*1024*1024) {
-                    uint8_t *buf = (uint8_t *)malloc(size);
-                    if (buf) {
-                        vm_size_t read = 0;
-                        if (vm_read_overwrite(task, addr, size, (vm_address_t)buf, &read) == KERN_SUCCESS) {
-                            for (vm_size_t i = 0; i + 4 <= read; i += 4) {
-                                if (*(int32_t *)(buf + i) == cible) {
-                                    [adressesTrouvees addObject:@(addr + i)];
-                                    if (adressesTrouvees.count >= 50000) break;
-                                }
-                            }
-                        }
-                        free(buf);
+        g_compteurTextures++;
+
+        // 3. Met à jour la page galerie_3D.html toutes les 5 textures pour économiser la batterie
+        if (g_compteurTextures % 5 == 0 || g_compteurTextures == 1) {
+            MettreAJourGalerieHTML();
+        }
+    });
+}
+
+// Convertit les pixels bruts OpenGL (RGBA ou BGRA) en PNG propre en arrière-plan
+static void ConvertirPixelsEnPNG(GLsizei width, GLsizei height, GLenum format, const GLvoid *pixels, NSString *nomFichier) {
+    size_t tailleOctets = (size_t)width * (size_t)height * 4;
+    NSData *copiePixels = [NSData dataWithBytes:pixels length:tailleOctets];
+    BOOL estBGRA = (format == GL_BGRA);
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+        CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+        CGBitmapInfo bitmapInfo = estBGRA 
+            ? (kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst) 
+            : (kCGBitmapByteOrderDefault | kCGImageAlphaPremultipliedLast);
+
+        CGContextRef context = CGBitmapContextCreate((void *)copiePixels.bytes, width, height, 8, width * 4, colorSpace, bitmapInfo);
+        
+        if (context) {
+            CGImageRef cgImage = CGBitmapContextCreateImage(context);
+            if (cgImage) {
+                UIImage *image = [UIImage imageWithCGImage:cgImage];
+                NSData *pngData = UIImagePNGRepresentation(image);
+                if (pngData) {
+                    EnregistrerDansNouveauPack(nomFichier, pngData);
+                }
+                CGImageRelease(cgImage);
+            }
+            CGContextRelease(context);
+        }
+        CGColorSpaceRelease(colorSpace);
+    });
+}
+
+// ============================================================================
+// BLOC 3 : PONT DIRECT AVEC LA GALERIE PHOTOS IPHONE (EXPORT & IMPORT)
+// ============================================================================
+
+// 1. Sauvegarde toutes les images extraites dans l'application Photos de l'iPhone
+static void ExporterToutVersGaleriePhotos(void) {
+    NSString *dossier = ObtenirDossierExtrait();
+    NSArray *fichiers = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dossier error:nil];
+    if (fichiers.count == 0) return;
+
+    [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:^(PHAuthorizationStatus status) {
+        if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) {
+            for (NSString *nom in fichiers) {
+                if ([nom.lowercaseString hasSuffix:@".png"]) {
+                    NSString *chemin = [dossier stringByAppendingPathComponent:nom];
+                    UIImage *img = [UIImage imageWithContentsOfFile:chemin];
+                    if (img) {
+                        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                            [PHAssetChangeRequest creationRequestForAssetFromImage:img];
+                        } completionHandler:nil];
                     }
                 }
-                addr += size;
-                if (adressesTrouvees.count >= 50000) break;
             }
-        } else {
-            NSMutableArray *res = [NSMutableArray array];
-            for (NSNumber *n in adressesTrouvees) {
-                int32_t val = 0; vm_size_t read = 0;
-                if (vm_read_overwrite(task, [n unsignedLongLongValue], 4, (vm_address_t)&val, &read) == KERN_SUCCESS && val == cible) {
-                    [res addObject:n];
-                }
-            }
-            adressesTrouvees = res;
         }
-    }
-    else if (modeScan == 1) { // INT16 (2 octets - Munitions GTA)
-        int16_t cible = (int16_t)[saisie intValue];
-        if (!affiner || !adressesTrouvees) {
-            adressesTrouvees = [NSMutableArray array];
-            vm_address_t addr = 0; vm_size_t size = 0;
-            while (true) {
-                vm_region_basic_info_data_64_t info;
-                mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-                mach_port_t obj;
-                if (vm_region_64(task, &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &obj) != KERN_SUCCESS) break;
-                if ((info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE) && size > 0 && size <= 64*1024*1024) {
-                    uint8_t *buf = (uint8_t *)malloc(size);
-                    if (buf) {
-                        vm_size_t read = 0;
-                        if (vm_read_overwrite(task, addr, size, (vm_address_t)buf, &read) == KERN_SUCCESS) {
-                            for (vm_size_t i = 0; i + 2 <= read; i += 2) {
-                                if (*(int16_t *)(buf + i) == cible) {
-                                    [adressesTrouvees addObject:@(addr + i)];
-                                    if (adressesTrouvees.count >= 50000) break;
-                                }
-                            }
-                        }
-                        free(buf);
-                    }
-                }
-                addr += size;
-                if (adressesTrouvees.count >= 50000) break;
-            }
-        } else {
-            NSMutableArray *res = [NSMutableArray array];
-            for (NSNumber *n in adressesTrouvees) {
-                int16_t val = 0; vm_size_t read = 0;
-                if (vm_read_overwrite(task, [n unsignedLongLongValue], 2, (vm_address_t)&val, &read) == KERN_SUCCESS && val == cible) {
-                    [res addObject:n];
-                }
-            }
-            adressesTrouvees = res;
-        }
-    }
-
-    else if (modeScan == 2) { // FLOAT (Décimal)
-        float cible = [saisie floatValue];
-        if (!affiner || !adressesTrouvees) {
-            adressesTrouvees = [NSMutableArray array];
-            vm_address_t addr = 0; vm_size_t size = 0;
-            while (true) {
-                vm_region_basic_info_data_64_t info;
-                mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-                mach_port_t obj;
-                if (vm_region_64(task, &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &obj) != KERN_SUCCESS) break;
-                if ((info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE) && size > 0 && size <= 64*1024*1024) {
-                    uint8_t *buf = (uint8_t *)malloc(size);
-                    if (buf) {
-                        vm_size_t read = 0;
-                        if (vm_read_overwrite(task, addr, size, (vm_address_t)buf, &read) == KERN_SUCCESS) {
-                            for (vm_size_t i = 0; i + 4 <= read; i += 4) {
-                                float val = *(float *)(buf + i);
-                                if (fabsf(val - cible) < 0.01f) {
-                                    [adressesTrouvees addObject:@(addr + i)];
-                                    if (adressesTrouvees.count >= 50000) break;
-                                }
-                            }
-                        }
-                        free(buf);
-                    }
-                }
-                addr += size;
-                if (adressesTrouvees.count >= 50000) break;
-            }
-        } else {
-            NSMutableArray *res = [NSMutableArray array];
-            for (NSNumber *n in adressesTrouvees) {
-                float val = 0; vm_size_t read = 0;
-                if (vm_read_overwrite(task, [n unsignedLongLongValue], 4, (vm_address_t)&val, &read) == KERN_SUCCESS && fabsf(val - cible) < 0.01f) {
-                    [res addObject:n];
-                }
-            }
-            adressesTrouvees = res;
-        }
-    }
-    else { // TEXTE UTF-8 (Mode 3)
-        const char *cStr = [saisie UTF8String];
-        if (!cStr) return;
-        size_t len = strlen(cStr);
-        if (len == 0) return;
-
-        if (!affiner || !adressesTrouvees) {
-            adressesTrouvees = [NSMutableArray array];
-            longueurTexteInitial = len;
-            vm_address_t addr = 0; vm_size_t size = 0;
-            while (true) {
-                vm_region_basic_info_data_64_t info;
-                mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-                mach_port_t obj;
-                if (vm_region_64(task, &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &obj) != KERN_SUCCESS) break;
-                if ((info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE) && size >= len && size <= 64*1024*1024) {
-                    uint8_t *buf = (uint8_t *)malloc(size);
-                    if (buf) {
-                        vm_size_t read = 0;
-                        if (vm_read_overwrite(task, addr, size, (vm_address_t)buf, &read) == KERN_SUCCESS) {
-                            for (vm_size_t i = 0; i + len <= read; i++) {
-                                if (buf[i] == (uint8_t)cStr[0] && memcmp(buf + i, cStr, len) == 0) {
-                                    [adressesTrouvees addObject:@(addr + i)];
-                                    if (adressesTrouvees.count >= 20000) break;
-                                }
-                            }
-                        }
-                        free(buf);
-                    }
-                }
-                addr += size;
-                if (adressesTrouvees.count >= 20000) break;
-            }
-        } else {
-            NSMutableArray *res = [NSMutableArray array];
-            uint8_t *chk = (uint8_t *)malloc(len);
-            if (!chk) return;
-            for (NSNumber *n in adressesTrouvees) {
-                vm_size_t read = 0;
-                if (vm_read_overwrite(task, [n unsignedLongLongValue], len, (vm_address_t)chk, &read) == KERN_SUCCESS && read == len && memcmp(chk, cStr, len) == 0) {
-                    [res addObject:n];
-                }
-            }
-            free(chk);
-            adressesTrouvees = res;
-        }
-    }
+    }];
 }
 
-static void ecrireUneAdresse(vm_address_t addr) {
-    mach_port_t task = mach_task_self();
-    if (modeScan == 0) {
-        vm_write(task, addr, (vm_offset_t)&valeurFreezeInt, sizeof(int32_t));
-    } else if (modeScan == 1) {
-        vm_write(task, addr, (vm_offset_t)&valeurFreezeInt16, sizeof(int16_t));
-    } else if (modeScan == 2) {
-        vm_write(task, addr, (vm_offset_t)&valeurFreezeFloat, sizeof(float));
-    }
-}
-
-static void ecrireToutesAdresses(void) {
-    if (!adressesTrouvees || adressesTrouvees.count == 0) return;
-    for (NSNumber *n in adressesTrouvees) {
-        ecrireUneAdresse([n unsignedLongLongValue]);
-    }
-}
-
-static void remplacerImagesDansVue(UIView *vue, UIImage *nouvelleImg) {
-    for (UIView *sub in vue.subviews) {
-        if ([sub isKindOfClass:[UIImageView class]]) {
-            UIImageView *iv = (UIImageView *)sub;
-            if (iv.image && iv.bounds.size.width > 20 && iv.bounds.size.height > 20) {
-                iv.image = nouvelleImg;
-            }
-        }
-        remplacerImagesDansVue(sub, nouvelleImg);
-    }
-}
-// ==========================================
-// 4. CONTRÔLEUR PRINCIPAL & LISTE DES ADRESSES
-// ==========================================
-@interface SuperModController : NSObject <UINavigationControllerDelegate, UIImagePickerControllerDelegate, UITableViewDataSource, UITableViewDelegate>
-+ (instancetype)shared;
-- (void)setupUI;
+// 2. Contrôleur pour choisir une image retouchée depuis ta Galerie Photos
+@interface SelecteurGalerie3D : NSObject <UIImagePickerControllerDelegate, UINavigationControllerDelegate>
++ (instancetype)partage;
+- (void)ouvrirGaleriePourTexture:(NSString *)nomCible;
 @end
 
-@implementation SuperModController
-
-+ (instancetype)shared {
-    static SuperModController *inst = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ inst = [[SuperModController alloc] init]; });
-    return inst;
-}
-
-- (UIWindow *)getKeyWindow {
-    for (UIWindowScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (scene.activationState == UISceneActivationStateForegroundActive) {
-            for (UIWindow *w in scene.windows) {
-                if (w.isKeyWindow) return w;
-            }
-        }
-    }
-    return nil;
-}
-
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (!adressesTrouvees) return 0;
-    return MIN(adressesTrouvees.count, 150);
-}
-
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"AddrCell"];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"AddrCell"];
-        cell.backgroundColor = [UIColor colorWithWhite:0.12 alpha:1.0];
-        cell.textLabel.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightBold];
-        cell.detailTextLabel.font = [UIFont systemFontOfSize:10];
-        cell.detailTextLabel.textColor = [UIColor lightGrayColor];
-    }
-
-    vm_address_t addr = [adressesTrouvees[indexPath.row] unsignedLongLongValue];
-    cell.textLabel.textColor = couleurThemeActuel();
-    cell.textLabel.text = [NSString stringWithFormat:@"#%ld  0x%llX", (long)(indexPath.row + 1), (unsigned long long)addr];
-
-    mach_port_t task = mach_task_self();
-    vm_size_t read = 0;
-    if (modeScan == 0) {
-        int32_t v = 0;
-        vm_read_overwrite(task, addr, 4, (vm_address_t)&v, &read);
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"Int32 actuel : %d  (Appuyer pour modifier)", v];
-    } else if (modeScan == 1) {
-        int16_t v = 0;
-        vm_read_overwrite(task, addr, 2, (vm_address_t)&v, &read);
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"Int16 actuel : %d  (Appuyer pour modifier)", v];
-    } else if (modeScan == 2) {
-        float v = 0;
-        vm_read_overwrite(task, addr, 4, (vm_address_t)&v, &read);
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"Float actuel : %.2f  (Appuyer pour modifier)", v];
-    } else {
-        char buf[32] = {0};
-        size_t l = MIN(longueurTexteInitial, 31);
-        vm_read_overwrite(task, addr, l, (vm_address_t)buf, &read);
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"Texte : %s", buf];
-    }
-    return cell;
-}
-
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (champValeur.text.length == 0) {
-        labelStatut.text = @"Entrez d'abord la nouvelle valeur en haut !";
-        return;
-    }
-
-    vm_address_t addr = [adressesTrouvees[indexPath.row] unsignedLongLongValue];
-    if (modeScan == 3) {
-        const char *newStr = [champValeur.text UTF8String];
-        size_t newLen = strlen(newStr);
-        if (newLen > longueurTexteInitial) {
-            labelStatut.text = [NSString stringWithFormat:@"Max %lu lettres !", (unsigned long)longueurTexteInitial];
-            return;
-        }
-        uint8_t *buf = (uint8_t *)calloc(longueurTexteInitial, 1);
-        memcpy(buf, newStr, newLen);
-        vm_write(mach_task_self(), addr, (vm_offset_t)buf, (mach_msg_type_number_t)longueurTexteInitial);
-        free(buf);
-    } else {
-        valeurFreezeInt = [champValeur.text intValue];
-        valeurFreezeInt16 = (int16_t)[champValeur.text intValue];
-        valeurFreezeFloat = [champValeur.text floatValue];
-        ecrireUneAdresse(addr);
-    }
-
-    [tableAdresses reloadData];
-    labelStatut.text = [NSString stringWithFormat:@"Adresse 0x%llX modifiée !", (unsigned long long)addr];
-}
-
-- (void)setupUI {
-    UIWindow *win = [self getKeyWindow];
-    if (!win) return;
-
-    [NSTimer scheduledTimerWithTimeInterval:0.3 repeats:YES block:^(NSTimer * _Nonnull timer) {
-        if (freezeValues && modeScan != 3) {
-            ecrireToutesAdresses();
-        }
-    }];
-
-    UIColor *theme = couleurThemeActuel();
-
-    floatBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    floatBtn.frame = CGRectMake(20, 70, 96, 34);
-    floatBtn.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94];
-    floatBtn.layer.cornerRadius = 17;
-    floatBtn.layer.borderWidth = 2.0;
-    floatBtn.layer.borderColor = theme.CGColor;
-    [floatBtn setTitle:@"VIP MENU" forState:UIControlStateNormal];
-    [floatBtn setTitleColor:theme forState:UIControlStateNormal];
-    floatBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-    [floatBtn addTarget:self action:@selector(toggleMenu) forControlEvents:UIControlEventTouchUpInside];
-
-    UIPanGestureRecognizer *panBtn = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragView:)];
-    [floatBtn addGestureRecognizer:panBtn];
-    [win addSubview:floatBtn];
-
-    menuPanel = [[UIView alloc] initWithFrame:CGRectMake(20, 110, 305, 365)];
-    menuPanel.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.96];
-    menuPanel.layer.cornerRadius = 15;
-    menuPanel.layer.borderWidth = 2.0;
-    menuPanel.layer.borderColor = theme.CGColor;
-    menuPanel.hidden = YES;
-
-    UIPanGestureRecognizer *panMenu = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragView:)];
-    [menuPanel addGestureRecognizer:panMenu];
-
-    UILabel *titre = [[UILabel alloc] initWithFrame:CGRectMake(12, 6, 200, 22)];
-    titre.text = @"SUPER MOD MENU v3.0 VIP";
-    titre.textColor = theme;
-    titre.tag = 999;
-    titre.font = [UIFont boldSystemFontOfSize:13];
-    [menuPanel addSubview:titre];
-
-    btnTheme = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnTheme.frame = CGRectMake(225, 5, 68, 24);
-    btnTheme.backgroundColor = theme;
-    btnTheme.layer.cornerRadius = 6;
-    [btnTheme setTitle:@"Thème" forState:UIControlStateNormal];
-    [btnTheme setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
-    btnTheme.titleLabel.font = [UIFont boldSystemFontOfSize:10];
-    [btnTheme addTarget:self action:@selector(changerTheme) forControlEvents:UIControlEventTouchUpInside];
-    [menuPanel addSubview:btnTheme];
-
-    UILabel *lblOpts = [[UILabel alloc] initWithFrame:CGRectMake(14, 34, 277, 16)];
-    lblOpts.text = @"120 FPS                Anti-Pub               Gel (Infini)";
-    lblOpts.textColor = [UIColor lightGrayColor];
-    lblOpts.font = [UIFont boldSystemFontOfSize:10];
-    [menuPanel addSubview:lblOpts];
-
-    UISwitch *swFps = [[UISwitch alloc] initWithFrame:CGRectMake(14, 52, 50, 28)];
-    swFps.transform = CGAffineTransformMakeScale(0.75, 0.75);
-    [swFps addTarget:self action:@selector(toggleFPS:) forControlEvents:UIControlEventValueChanged];
-    [menuPanel addSubview:swFps];
-
-    UISwitch *swAds = [[UISwitch alloc] initWithFrame:CGRectMake(122, 52, 50, 28)];
-    swAds.transform = CGAffineTransformMakeScale(0.75, 0.75);
-    [swAds addTarget:self action:@selector(toggleAds:) forControlEvents:UIControlEventValueChanged];
-    [menuPanel addSubview:swAds];
-
-    UISwitch *swFreeze = [[UISwitch alloc] initWithFrame:CGRectMake(228, 52, 50, 28)];
-    swFreeze.transform = CGAffineTransformMakeScale(0.75, 0.75);
-    [swFreeze addTarget:self action:@selector(toggleFreeze:) forControlEvents:UIControlEventValueChanged];
-    [menuPanel addSubview:swFreeze];
-
-    segmentType = [[UISegmentedControl alloc] initWithItems:@[@"Int32", @"Int16 (GTA)", @"Float", @"Texte"]];
-    segmentType.frame = CGRectMake(12, 86, 281, 26);
-    segmentType.selectedSegmentIndex = 0;
-    segmentType.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1.0];
-    [segmentType setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor], NSFontAttributeName: [UIFont boldSystemFontOfSize:10]} forState:UIControlStateNormal];
-    [segmentType setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor blackColor], NSFontAttributeName: [UIFont boldSystemFontOfSize:10]} forState:UIControlStateSelected];
-    [segmentType addTarget:self action:@selector(changeMode:) forControlEvents:UIControlEventValueChanged];
-    [menuPanel addSubview:segmentType];
-
-    champValeur = [[UITextField alloc] initWithFrame:CGRectMake(12, 118, 281, 32)];
-    champValeur.backgroundColor = [UIColor whiteColor];
-    champValeur.textColor = [UIColor blackColor];
-    champValeur.placeholder = @"Entrez la valeur ou le nom...";
-    champValeur.keyboardType = UIKeyboardTypeNumberPad;
-    champValeur.autocorrectionType = UITextAutocorrectionTypeNo;
-    champValeur.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    champValeur.borderStyle = UITextBorderStyleRoundedRect;
-    champValeur.font = [UIFont systemFontOfSize:13];
-
-    UIToolbar *tb = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 38)];
-    UIBarButtonItem *flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-    UIBarButtonItem *done = [[UIBarButtonItem alloc] initWithTitle:@"Fermer Clavier" style:UIBarButtonItemStyleDone target:champValeur action:@selector(resignFirstResponder)];
-    tb.items = @[flex, done];
-    champValeur.inputAccessoryView = tb;
-    [menuPanel addSubview:champValeur];
-
-    // Ligne 1 : Chercher | Affiner
-    UIButton *btnChercher = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnChercher.frame = CGRectMake(12, 156, 136, 30);
-    btnChercher.backgroundColor = [UIColor colorWithRed:0.1 green:0.48 blue:0.88 alpha:1.0];
-    btnChercher.layer.cornerRadius = 7;
-    [btnChercher setTitle:@"1. Chercher" forState:UIControlStateNormal];
-    [btnChercher setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btnChercher.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-    [btnChercher addTarget:self action:@selector(actionChercher) forControlEvents:UIControlEventTouchUpInside];
-    [menuPanel addSubview:btnChercher];
-
-    UIButton *btnAffiner = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnAffiner.frame = CGRectMake(157, 156, 136, 30);
-    btnAffiner.backgroundColor = [UIColor colorWithRed:0.88 green:0.52 blue:0.08 alpha:1.0];
-    btnAffiner.layer.cornerRadius = 7;
-    [btnAffiner setTitle:@"2. Affiner" forState:UIControlStateNormal];
-    [btnAffiner setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btnAffiner.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-    [btnAffiner addTarget:self action:@selector(actionAffiner) forControlEvents:UIControlEventTouchUpInside];
-    [menuPanel addSubview:btnAffiner];
-
-    // Ligne 2 : Modifier Tout | Voir Adresses
-    UIButton *btnModifier = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnModifier.frame = CGRectMake(12, 192, 165, 32);
-    btnModifier.backgroundColor = [UIColor colorWithRed:0.14 green:0.72 blue:0.32 alpha:1.0];
-    btnModifier.layer.cornerRadius = 7;
-    [btnModifier setTitle:@"3. Modifier Tout" forState:UIControlStateNormal];
-    [btnModifier setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btnModifier.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-    [btnModifier addTarget:self action:@selector(actionModifier) forControlEvents:UIControlEventTouchUpInside];
-    [menuPanel addSubview:btnModifier];
-
-    UIButton *btnVoirAddr = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnVoirAddr.frame = CGRectMake(183, 192, 110, 32);
-    btnVoirAddr.backgroundColor = [UIColor colorWithWhite:0.22 alpha:1.0];
-    btnVoirAddr.layer.cornerRadius = 7;
-    [btnVoirAddr setTitle:@"Voir Adresses" forState:UIControlStateNormal];
-    [btnVoirAddr setTitleColor:theme forState:UIControlStateNormal];
-    btnVoirAddr.tag = 998;
-    btnVoirAddr.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-    [btnVoirAddr addTarget:self action:@selector(toggleListeAdresses) forControlEvents:UIControlEventTouchUpInside];
-    [menuPanel addSubview:btnVoirAddr];
-
-    // Ligne 3 : Auto-Essence/Vie | Codes GTA
-    UIButton *btnAuto = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnAuto.frame = CGRectMake(12, 230, 165, 30);
-    btnAuto.backgroundColor = [UIColor colorWithRed:0.85 green:0.35 blue:0.15 alpha:1.0];
-    btnAuto.layer.cornerRadius = 7;
-    [btnAuto setTitle:@"Auto-Essence / Vie" forState:UIControlStateNormal];
-    [btnAuto setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btnAuto.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-    [btnAuto addTarget:self action:@selector(actionAutoInfini) forControlEvents:UIControlEventTouchUpInside];
-    [menuPanel addSubview:btnAuto];
-
-    UIButton *btnGTA = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnGTA.frame = CGRectMake(183, 230, 110, 30);
-    btnGTA.backgroundColor = [UIColor colorWithRed:0.35 green:0.25 blue:0.75 alpha:1.0];
-    btnGTA.layer.cornerRadius = 7;
-    [btnGTA setTitle:@"Codes GTA" forState:UIControlStateNormal];
-    [btnGTA setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btnGTA.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-    [btnGTA addTarget:self action:@selector(togglePanneauGTA) forControlEvents:UIControlEventTouchUpInside];
-    [menuPanel addSubview:btnGTA];
-
-    // Ligne 4 : Image (Galerie) | Save | RAZ
-    UIButton *btnImage = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnImage.frame = CGRectMake(12, 266, 155, 30);
-    btnImage.backgroundColor = [UIColor colorWithRed:0.55 green:0.22 blue:0.82 alpha:1.0];
-    btnImage.layer.cornerRadius = 7;
-    [btnImage setTitle:@"Image (Galerie)" forState:UIControlStateNormal];
-    [btnImage setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btnImage.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-    [btnImage addTarget:self action:@selector(choisirImageGalerie) forControlEvents:UIControlEventTouchUpInside];
-    [menuPanel addSubview:btnImage];
-
-    UIButton *btnSave = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnSave.frame = CGRectMake(173, 266, 58, 30);
-    btnSave.backgroundColor = [UIColor colorWithRed:0.08 green:0.62 blue:0.62 alpha:1.0];
-    btnSave.layer.cornerRadius = 7;
-    [btnSave setTitle:@"Save" forState:UIControlStateNormal];
-    [btnSave setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btnSave.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-    [btnSave addTarget:self action:@selector(actionSauvegarder) forControlEvents:UIControlEventTouchUpInside];
-    [menuPanel addSubview:btnSave];
-
-    UIButton *btnReset = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnReset.frame = CGRectMake(236, 266, 57, 30);
-    btnReset.backgroundColor = [UIColor colorWithRed:0.82 green:0.18 blue:0.22 alpha:1.0];
-    btnReset.layer.cornerRadius = 7;
-    [btnReset setTitle:@"RAZ" forState:UIControlStateNormal];
-    [btnReset setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btnReset.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-    [btnReset addTarget:self action:@selector(actionReset) forControlEvents:UIControlEventTouchUpInside];
-    [menuPanel addSubview:btnReset];
-
-    labelStatut = [[UILabel alloc] initWithFrame:CGRectMake(12, 302, 281, 52)];
-    labelStatut.text = @"VIP v3.0 prêt. Choisissez un mode.";
-    labelStatut.textColor = [UIColor lightGrayColor];
-    labelStatut.textAlignment = NSTextAlignmentCenter;
-    labelStatut.numberOfLines = 2;
-    labelStatut.font = [UIFont systemFontOfSize:10];
-    [menuPanel addSubview:labelStatut];
-
-    [win addSubview:menuPanel];
-
-    // Panneau secondaire 1 : Liste des adresses
-    listePanel = [[UIView alloc] initWithFrame:CGRectMake(35, 115, 290, 290)];
-    listePanel.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.97];
-    listePanel.layer.cornerRadius = 12;
-    listePanel.layer.borderWidth = 1.5;
-    listePanel.layer.borderColor = theme.CGColor;
-    listePanel.hidden = YES;
-
-    UILabel *lblListe = [[UILabel alloc] initWithFrame:CGRectMake(10, 6, 210, 24)];
-    lblListe.text = @"Adresses Trouvées (Cliquez 1)";
-    lblListe.textColor = [UIColor whiteColor];
-    lblListe.font = [UIFont boldSystemFontOfSize:11];
-    [listePanel addSubview:lblListe];
-
-    UIButton *btnFermerListe = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnFermerListe.frame = CGRectMake(230, 5, 52, 24);
-    [btnFermerListe setTitle:@"Fermer" forState:UIControlStateNormal];
-    [btnFermerListe setTitleColor:[UIColor systemRedColor] forState:UIControlStateNormal];
-    btnFermerListe.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-    [btnFermerListe addTarget:self action:@selector(toggleListeAdresses) forControlEvents:UIControlEventTouchUpInside];
-    [listePanel addSubview:btnFermerListe];
-
-    tableAdresses = [[UITableView alloc] initWithFrame:CGRectMake(6, 34, 278, 248) style:UITableViewStylePlain];
-    tableAdresses.backgroundColor = [UIColor colorWithWhite:0.1 alpha:1.0];
-    tableAdresses.dataSource = self;
-    tableAdresses.delegate = self;
-    tableAdresses.rowHeight = 40;
-    [listePanel addSubview:tableAdresses];
-    [win addSubview:listePanel];
-
-    // Panneau secondaire 2 : Codes GTA
-    gtaPanel = [[UIView alloc] initWithFrame:CGRectMake(40, 120, 280, 240)];
-    gtaPanel.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.97];
-    gtaPanel.layer.cornerRadius = 12;
-    gtaPanel.layer.borderWidth = 1.5;
-    gtaPanel.layer.borderColor = theme.CGColor;
-    gtaPanel.hidden = YES;
-
-    UILabel *lblGTA = [[UILabel alloc] initWithFrame:CGRectMake(12, 6, 190, 24)];
-    lblGTA.text = @"CODES DE TRICHE GTA";
-    lblGTA.textColor = [UIColor whiteColor];
-    lblGTA.font = [UIFont boldSystemFontOfSize:12];
-    [gtaPanel addSubview:lblGTA];
-
-    UIButton *btnFermerGTA = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnFermerGTA.frame = CGRectMake(218, 5, 54, 24);
-    [btnFermerGTA setTitle:@"Fermer" forState:UIControlStateNormal];
-    [btnFermerGTA setTitleColor:[UIColor systemRedColor] forState:UIControlStateNormal];
-    btnFermerGTA.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-    [btnFermerGTA addTarget:self action:@selector(togglePanneauGTA) forControlEvents:UIControlEventTouchUpInside];
-    [gtaPanel addSubview:btnFermerGTA];
-
-    NSArray *codesGTA = @[@"HESOYAM", @"ASNAEB", @"JUMPJET", @"UZUMYMW", @"AEZAKMI", @"BAGUVIX"];
-    NSArray *titresGTA = @[@"HESOYAM (Vie/Armure/$)", @"ASNAEB (0 Étoile)", @"JUMPJET (Avion Chasse)", @"UZUMYMW (Armes Pro)", @"AEZAKMI (Jamais Recherché)", @"BAGUVIX (Vie Infinie)"];
-
-    for (NSInteger i = 0; i < codesGTA.count; i++) {
-        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-        b.frame = CGRectMake(12, 36 + (i * 32), 256, 27);
-        b.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1.0];
-        b.layer.cornerRadius = 6;
-        b.tag = i;
-        [b setTitle:titresGTA[i] forState:UIControlStateNormal];
-        [b setTitleColor:theme forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-        [b addTarget:self action:@selector(executerCodeGTA:) forControlEvents:UIControlEventTouchUpInside];
-        [gtaPanel addSubview:b];
-    }
-    [win addSubview:gtaPanel];
-        // Bandeau du chronomètre VIP dans le menu principal
-    labelChronoVIP = [[UILabel alloc] initWithFrame:CGRectMake(12, 342, 281, 18)];
-    labelChronoVIP.text = @"Statut : Vérification...";
-    labelChronoVIP.textColor = theme;
-    labelChronoVIP.textAlignment = NSTextAlignmentCenter;
-    labelChronoVIP.font = [UIFont boldSystemFontOfSize:10];
-    [menuPanel addSubview:labelChronoVIP];
-
-    // Panneau de verrouillage par Code VIP
-    loginPanel = [[UIView alloc] initWithFrame:CGRectMake(35, 115, 280, 215)];
-    loginPanel.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.98];
-    loginPanel.layer.cornerRadius = 15;
-    loginPanel.layer.borderWidth = 2.0;
-    loginPanel.layer.borderColor = theme.CGColor;
-    loginPanel.hidden = YES;
-
-    UIPanGestureRecognizer *panLogin = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragView:)];
-    [loginPanel addGestureRecognizer:panLogin];
-
-    UILabel *lblLock = [[UILabel alloc] initWithFrame:CGRectMake(10, 12, 260, 24)];
-    lblLock.text = @"ACTIVATION VIP REQUISE";
-    lblLock.textColor = theme;
-    lblLock.textAlignment = NSTextAlignmentCenter;
-    lblLock.font = [UIFont boldSystemFontOfSize:14];
-    [loginPanel addSubview:lblLock];
-
-    UILabel *lblSubLock = [[UILabel alloc] initWithFrame:CGRectMake(15, 38, 250, 30)];
-    lblSubLock.text = @"Entrez votre clé d'accès personnelle pour débloquer le menu.";
-    lblSubLock.textColor = [UIColor lightGrayColor];
-    lblSubLock.textAlignment = NSTextAlignmentCenter;
-    lblSubLock.numberOfLines = 2;
-    lblSubLock.font = [UIFont systemFontOfSize:11];
-    [loginPanel addSubview:lblSubLock];
-
-    champCodeVIP = [[UITextField alloc] initWithFrame:CGRectMake(20, 76, 240, 36)];
-    champCodeVIP.backgroundColor = [UIColor whiteColor];
-    champCodeVIP.textColor = [UIColor blackColor];
-    champCodeVIP.placeholder = @"Entrez votre code VIP...";
-    champCodeVIP.autocorrectionType = UITextAutocorrectionTypeNo;
-    champCodeVIP.autocapitalizationType = UITextAutocapitalizationTypeWords;
-    champCodeVIP.borderStyle = UITextBorderStyleRoundedRect;
-    champCodeVIP.textAlignment = NSTextAlignmentCenter;
-    champCodeVIP.font = [UIFont boldSystemFontOfSize:14];
-
-    UIToolbar *tbVIP = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 38)];
-    UIBarButtonItem *flexVIP = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-    UIBarButtonItem *doneVIP = [[UIBarButtonItem alloc] initWithTitle:@"Fermer Clavier" style:UIBarButtonItemStyleDone target:champCodeVIP action:@selector(resignFirstResponder)];
-    tbVIP.items = @[flexVIP, doneVIP];
-    champCodeVIP.inputAccessoryView = tbVIP;
-    [loginPanel addSubview:champCodeVIP];
-
-    UIButton *btnValiderCode = [UIButton buttonWithType:UIButtonTypeSystem];
-    btnValiderCode.frame = CGRectMake(20, 122, 240, 38);
-    btnValiderCode.backgroundColor = theme;
-    btnValiderCode.layer.cornerRadius = 8;
-    [btnValiderCode setTitle:@"ACTIVER LE MENU" forState:UIControlStateNormal];
-    [btnValiderCode setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
-    btnValiderCode.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    [btnValiderCode addTarget:self action:@selector(validerCodeVIP) forControlEvents:UIControlEventTouchUpInside];
-    [loginPanel addSubview:btnValiderCode];
-
-    labelErreurVIP = [[UILabel alloc] initWithFrame:CGRectMake(15, 168, 250, 34)];
-    labelErreurVIP.text = @"";
-    labelErreurVIP.textColor = [UIColor systemRedColor];
-    labelErreurVIP.textAlignment = NSTextAlignmentCenter;
-    labelErreurVIP.numberOfLines = 2;
-    labelErreurVIP.font = [UIFont boldSystemFontOfSize:11];
-    [loginPanel addSubview:labelErreurVIP];
-
-    [win addSubview:loginPanel];
-
-    // Vérification initiale de la licence + minuteur chaque seconde
-    [self verifierLicenceEnDirect];
-    [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
-        [self verifierLicenceEnDirect];
-    }];
-
-}
-- (void)verifierLicenceEnDirect {
-    NSUserDefaults *prefs = [NSUserDefaults standardUserDefaults];
-    NSString *codeActif = [prefs stringForKey:@"VIP_ActiveCode"];
-
-    if (!codeActif || codeActif.length == 0) {
-        licenceActive = NO;
-        estProprietaire = NO;
-        return;
-    }
-
-    if ([codeActif isEqualToString:@"Hamid"]) {
-        licenceActive = YES;
-        estProprietaire = YES;
-        if (labelChronoVIP) {
-            labelChronoVIP.text = @"VIP : Propriétaire Hamid (Illimité)";
-        }
-        return;
-    }
-
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    NSTimeInterval lastSeen = [prefs doubleForKey:@"VIP_LastTimestamp"];
-    NSTimeInterval expireAt = [prefs doubleForKey:@"VIP_ExpireTimestamp"];
-
-    if (lastSeen > 0 && (now + 60.0) < lastSeen) {
-        expireAt = 0;
-    }
-
-    if (now >= expireAt || expireAt <= 0) {
-        NSMutableArray *expires = [[prefs arrayForKey:@"VIP_ExpiredList"] mutableCopy] ?: [NSMutableArray array];
-        if (![expires containsObject:codeActif]) {
-            [expires addObject:codeActif];
-            [prefs setObject:expires forKey:@"VIP_ExpiredList"];
-        }
-        [prefs removeObjectForKey:@"VIP_ActiveCode"];
-        [prefs removeObjectForKey:@"VIP_ExpireTimestamp"];
-        [prefs synchronize];
-
-        licenceActive = NO;
-        estProprietaire = NO;
-        freezeValues = NO;
-        menuPanel.hidden = YES;
-        listePanel.hidden = YES;
-        gtaPanel.hidden = YES;
-        loginPanel.hidden = NO;
-        labelErreurVIP.text = [NSString stringWithFormat:@"Le code '%@' a expiré définitivement !", codeActif];
-        return;
-    }
-
-    [prefs setDouble:now forKey:@"VIP_LastTimestamp"];
-    licenceActive = YES;
-    estProprietaire = NO;
-
-    NSInteger restant = (NSInteger)(expireAt - now);
-    NSInteger jours = restant / 86400;
-    NSInteger heures = (restant % 86400) / 3600;
-    NSInteger minutes = (restant % 3600) / 60;
-    NSInteger secondes = restant % 60;
-
-    if (labelChronoVIP) {
-        if (jours > 0) {
-            labelChronoVIP.text = [NSString stringWithFormat:@"%@ : %ldj %02ldh %02ldm %02lds", codeActif, (long)jours, (long)heures, (long)minutes, (long)secondes];
-        } else {
-            labelChronoVIP.text = [NSString stringWithFormat:@"%@ : %02ldh %02ldm %02lds", codeActif, (long)heures, (long)minutes, (long)secondes];
-        }
-    }
-}
-
-- (void)validerCodeVIP {
-    [champCodeVIP resignFirstResponder];
-    NSString *saisie = [champCodeVIP.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (saisie.length == 0) {
-        labelErreurVIP.text = @"Veuillez entrer un code.";
-        return;
-    }
-
-    NSUserDefaults *prefs = [NSUserDefaults standardUserDefaults];
-    NSArray *expires = [prefs arrayForKey:@"VIP_ExpiredList"];
-    if (expires && [expires containsObject:saisie] && ![saisie isEqualToString:@"Hamid"]) {
-        labelErreurVIP.text = @"Ce code a déjà expiré et est bloqué à vie !";
-        return;
-    }
-
-    NSTimeInterval duree = dureePourCode(saisie);
-    if (duree == 0) {
-        labelErreurVIP.text = @"Code invalide ou inconnu.";
-        return;
-    }
-
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    [prefs setObject:saisie forKey:@"VIP_ActiveCode"];
-    [prefs setDouble:now forKey:@"VIP_LastTimestamp"];
-
-    if (duree > 0) {
-        [prefs setDouble:(now + duree) forKey:@"VIP_ExpireTimestamp"];
-    } else {
-        [prefs removeObjectForKey:@"VIP_ExpireTimestamp"];
-    }
-    [prefs synchronize];
-
-    labelErreurVIP.text = @"";
-    champCodeVIP.text = @"";
-    [self verifierLicenceEnDirect];
-
-    loginPanel.hidden = YES;
-    menuPanel.hidden = NO;
-}
-
-- (void)dragView:(UIPanGestureRecognizer *)pan {
-    UIView *sv = pan.view.superview;
-    CGPoint t = [pan translationInView:sv];
-    pan.view.center = CGPointMake(pan.view.center.x + t.x, pan.view.center.y + t.y);
-    [pan setTranslation:CGPointZero inView:sv];
-}
-
-- (void)toggleMenu {
-    [champValeur resignFirstResponder];
-    [champCodeVIP resignFirstResponder];
-    [self verifierLicenceEnDirect];
-
-    if (!licenceActive) {
-        menuPanel.hidden = YES;
-        listePanel.hidden = YES;
-        gtaPanel.hidden = YES;
-        loginPanel.hidden = !loginPanel.hidden;
-        return;
-    }
-
-    loginPanel.hidden = YES;
-    menuPanel.hidden = !menuPanel.hidden;
-    if (menuPanel.hidden) {
-        listePanel.hidden = YES;
-        gtaPanel.hidden = YES;
-    }
-}
-
-
-- (void)toggleListeAdresses {
-    listePanel.hidden = !listePanel.hidden;
-    if (!listePanel.hidden) {
-        gtaPanel.hidden = YES;
-        [tableAdresses reloadData];
-    }
-}
-
-- (void)togglePanneauGTA {
-    gtaPanel.hidden = !gtaPanel.hidden;
-    if (!gtaPanel.hidden) {
-        listePanel.hidden = YES;
-    }
-}
-
-- (void)changerTheme {
-    indexTheme = (indexTheme + 1) % 4;
-    UIColor *theme = couleurThemeActuel();
-    floatBtn.layer.borderColor = theme.CGColor;
-    [floatBtn setTitleColor:theme forState:UIControlStateNormal];
-    menuPanel.layer.borderColor = theme.CGColor;
-    listePanel.layer.borderColor = theme.CGColor;
-    gtaPanel.layer.borderColor = theme.CGColor;
-    btnTheme.backgroundColor = theme;
-
-    UILabel *titre = (UILabel *)[menuPanel viewWithTag:999];
-    if (titre) titre.textColor = theme;
-    UIButton *btnVoir = (UIButton *)[menuPanel viewWithTag:998];
-    if (btnVoir) [btnVoir setTitleColor:theme forState:UIControlStateNormal];
-
-    for (UIView *sub in gtaPanel.subviews) {
-        if ([sub isKindOfClass:[UIButton class]] && sub.frame.origin.y > 30) {
-            [(UIButton *)sub setTitleColor:theme forState:UIControlStateNormal];
-        }
-    }
-    [tableAdresses reloadData];
-    labelStatut.text = @"Thème de couleur mis à jour !";
-}
-
-- (void)toggleFPS:(UISwitch *)s { turboFPS = s.isOn; }
-- (void)toggleAds:(UISwitch *)s { blockAds = s.isOn; }
-- (void)toggleFreeze:(UISwitch *)s { freezeValues = s.isOn; }
-
-- (void)changeMode:(UISegmentedControl *)s {
-    [champValeur resignFirstResponder];
-    adressesTrouvees = nil;
-    champValeur.text = @"";
-    modeScan = s.selectedSegmentIndex;
-    if (modeScan == 0) {
-        champValeur.keyboardType = UIKeyboardTypeNumberPad;
-        champValeur.placeholder = @"Ex: 98306 (Int32)...";
-        labelStatut.text = @"Mode Int32 (Argent, Pièces, Scores).";
-    } else if (modeScan == 1) {
-        champValeur.keyboardType = UIKeyboardTypeNumberPad;
-        champValeur.placeholder = @"Ex: 12 (Munitions GTA)...";
-        labelStatut.text = @"Mode Int16 (Max 30000 - Spécial GTA).";
-    } else if (modeScan == 2) {
-        champValeur.keyboardType = UIKeyboardTypeDecimalPad;
-        champValeur.placeholder = @"Ex: 100.0 ou 1.5...";
-        labelStatut.text = @"Mode Float (Essence, Vie, Distance).";
-    } else {
-        champValeur.keyboardType = UIKeyboardTypeDefault;
-        champValeur.placeholder = @"Ex: FAMILY CAR ou Nom...";
-        labelStatut.text = @"Mode Texte (Respecter majuscules).";
-    }
-    [champValeur reloadInputViews];
-}
-
-- (void)actionReset {
-    adressesTrouvees = nil;
-    longueurTexteInitial = 0;
-    freezeValues = NO;
-    champValeur.text = @"";
-    [tableAdresses reloadData];
-    labelStatut.text = @"Scan et Gel réinitialisés.";
-}
-
-- (void)actionSauvegarder {
-    [champValeur resignFirstResponder];
-    [[NSUserDefaults standardUserDefaults] synchronize];
-    [[NSNotificationCenter defaultCenter] postNotificationName:UIApplicationWillResignActiveNotification object:[UIApplication sharedApplication]];
-    [[NSNotificationCenter defaultCenter] postNotificationName:UIApplicationDidBecomeActiveNotification object:[UIApplication sharedApplication]];
-    labelStatut.text = @"Sauvegarde forcée sur le disque !";
-}
-
-- (void)actionChercher {
-    [champValeur resignFirstResponder];
-    if (champValeur.text.length == 0) return;
-    NSString *s = champValeur.text;
-    labelStatut.text = @"Scan mémoire en cours...";
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        scannerMemoire(s, NO);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [tableAdresses reloadData];
-            labelStatut.text = [NSString stringWithFormat:@"Trouvé : %lu adresses", (unsigned long)adressesTrouvees.count];
-        });
+@implementation SelecteurGalerie3D
+
++ (instancetype)partage {
+    static SelecteurGalerie3D *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[SelecteurGalerie3D alloc] init];
     });
+    return instance;
 }
 
-- (void)actionAffiner {
-    [champValeur resignFirstResponder];
-    if (champValeur.text.length == 0 || adressesTrouvees.count == 0) return;
-    NSString *s = champValeur.text;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        scannerMemoire(s, YES);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [tableAdresses reloadData];
-            labelStatut.text = [NSString stringWithFormat:@"Restant : %lu adresses", (unsigned long)adressesTrouvees.count];
-        });
-    });
-}
+- (void)ouvrirGaleriePourTexture:(NSString *)nomCible {
+    if (!nomCible || nomCible.length == 0) return;
+    g_derniereTextureSelectionnee = [nomCible copy];
 
-- (void)actionModifier {
-    [champValeur resignFirstResponder];
-    if (champValeur.text.length == 0 || adressesTrouvees.count == 0) return;
-    if (adressesTrouvees.count > 40) {
-        labelStatut.text = @"Trop de résultats (>40) ! Utilisez Voir Adresses.";
-        return;
-    }
-
-    if (modeScan == 3) {
-        const char *newStr = [champValeur.text UTF8String];
-        if (!newStr) return;
-        size_t newLen = strlen(newStr);
-        if (newLen > longueurTexteInitial) {
-            labelStatut.text = [NSString stringWithFormat:@"Max %lu lettres !", (unsigned long)longueurTexteInitial];
-            return;
-        }
-        uint8_t *buf = (uint8_t *)calloc(longueurTexteInitial, 1);
-        if (!buf) return;
-        memcpy(buf, newStr, newLen);
-        mach_port_t task = mach_task_self();
-        for (NSNumber *n in adressesTrouvees) {
-            vm_write(task, [n unsignedLongLongValue], (vm_offset_t)buf, (mach_msg_type_number_t)longueurTexteInitial);
-        }
-        free(buf);
-        labelStatut.text = [NSString stringWithFormat:@"Texte modifié (%lu) !", (unsigned long)adressesTrouvees.count];
-    } else {
-        valeurFreezeInt = [champValeur.text intValue];
-        valeurFreezeInt16 = (int16_t)[champValeur.text intValue];
-        valeurFreezeFloat = [champValeur.text floatValue];
-        ecrireToutesAdresses();
-        [tableAdresses reloadData];
-        labelStatut.text = [NSString stringWithFormat:@"Modifié en %@ !", champValeur.text];
-    }
-}
-
-- (void)actionAutoInfini {
-    labelStatut.text = @"Roulez/Jouez ! Analyse jauge (2.5s)...";
-    modeScan = 2;
-    segmentType.selectedSegmentIndex = 2;
-
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        mach_port_t task = mach_task_self();
-        NSMutableArray *candidats = [NSMutableArray array];
-        NSMutableArray *valeursInit = [NSMutableArray array];
-
-        vm_address_t addr = 0; vm_size_t size = 0;
-        while (true) {
-            vm_region_basic_info_data_64_t info;
-            mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-            mach_port_t obj;
-            if (vm_region_64(task, &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &obj) != KERN_SUCCESS) break;
-            if ((info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE) && size > 0 && size <= 64*1024*1024) {
-                uint8_t *buf = (uint8_t *)malloc(size);
-                if (buf) {
-                    vm_size_t read = 0;
-                    if (vm_read_overwrite(task, addr, size, (vm_address_t)buf, &read) == KERN_SUCCESS) {
-                        for (vm_size_t i = 0; i + 4 <= read; i += 4) {
-                            float val = *(float *)(buf + i);
-                            if ((val > 0.1f && val <= 1.0f) || (val > 10.0f && val <= 100.0f)) {
-                                [candidats addObject:@(addr + i)];
-                                [valeursInit addObject:@(val)];
-                                if (candidats.count >= 60000) break;
-                            }
-                        }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *rootVC = nil;
+        for (UIWindowScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (scene.activationState == UISceneActivationStateForegroundActive) {
+                for (UIWindow *w in scene.windows) {
+                    if (w.isKeyWindow && w.rootViewController) {
+                        rootVC = w.rootViewController;
+                        break;
                     }
-                    free(buf);
-                }
-            }
-            addr += size;
-            if (candidats.count >= 60000) break;
-        }
-
-        [NSThread sleepForTimeInterval:2.5];
-
-        NSMutableArray *trouvees = [NSMutableArray array];
-        for (NSUInteger idx = 0; idx < candidats.count; idx++) {
-            vm_address_t a = [candidats[idx] unsignedLongLongValue];
-            float oldV = [valeursInit[idx] floatValue];
-            float newV = 0; vm_size_t read = 0;
-            if (vm_read_overwrite(task, a, 4, (vm_address_t)&newV, &read) == KERN_SUCCESS) {
-                if (newV > 0.0f && newV < oldV && (oldV - newV) < 25.0f) {
-                    [trouvees addObject:@(a)];
                 }
             }
         }
+        if (!rootVC) return;
 
-        dispatch_async(dispatch_get_main_queue(), ^{
-            adressesTrouvees = trouvees;
-            [tableAdresses reloadData];
-            if (trouvees.count > 0 && trouvees.count <= 80) {
-                valeurFreezeFloat = 100.0f;
-                freezeValues = YES;
-                ecrireToutesAdresses();
-                labelStatut.text = [NSString stringWithFormat:@"Auto-Infini actif sur %lu jauges !", (unsigned long)trouvees.count];
-            } else {
-                labelStatut.text = [NSString stringWithFormat:@"%lu jauges détectées. Réessayez en mouvement.", (unsigned long)trouvees.count];
-            }
-        });
+        while (rootVC.presentedViewController) {
+            rootVC = rootVC.presentedViewController;
+        }
+
+        UIImagePickerController *picker = [[UIImagePickerController alloc] init];
+        picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
+        picker.delegate = self;
+        picker.allowsEditing = NO;
+        [rootVC presentViewController:picker animated:YES completion:nil];
     });
 }
 
-- (void)executerCodeGTA:(UIButton *)sender {
-    NSArray *codesGTA = @[@"HESOYAM", @"ASNAEB", @"JUMPJET", @"UZUMYMW", @"AEZAKMI", @"BAGUVIX"];
-    if (sender.tag < 0 || sender.tag >= codesGTA.count) return;
-    NSString *code = codesGTA[sender.tag];
-
-    UIWindow *win = [self getKeyWindow];
-    if (win) injecterFrappeClavier(win, code);
-    [UIPasteboard generalPasteboard].string = code;
-    labelStatut.text = [NSString stringWithFormat:@"Code %@ envoyé (et copié) !", code];
-}
-
-- (void)choisirImageGalerie {
-    UIWindow *win = [self getKeyWindow];
-    if (!win || !win.rootViewController) return;
-    menuPanel.hidden = YES;
-
-    UIImagePickerController *picker = [[UIImagePickerController alloc] init];
-    picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
-    picker.delegate = self;
-    [win.rootViewController presentViewController:picker animated:YES completion:nil];
-}
-
-- (void)imagePickerController:(UIImagePickerController *)picker didFinishPickingMediaWithInfo:(NSDictionary<UIImagePickerControllerInfoKey,id> *)info {
-    UIImage *img = info[UIImagePickerControllerOriginalImage];
-    [picker dismissViewControllerAnimated:YES completion:^{
-        menuPanel.hidden = NO;
-        if (img) {
-            UIWindow *win = [self getKeyWindow];
-            remplacerImagesDansVue(win, img);
-            labelStatut.text = @"Image appliquée !";
+- (void)imagePickerController:(UIImagePickerController *)picker didFinishPickingMediaWithInfo:(NSDictionary<UIImagePickerControllerInfoKey, id> *)info {
+    UIImage *imageChoisie = info[UIImagePickerControllerOriginalImage];
+    if (imageChoisie && g_derniereTextureSelectionnee) {
+        NSData *pngData = UIImagePNGRepresentation(imageChoisie);
+        if (pngData) {
+            NSString *cheminDestination = [ObtenirDossierMod() stringByAppendingPathComponent:g_derniereTextureSelectionnee];
+            [pngData writeToFile:cheminDestination atomically:YES];
         }
-    }];
+    }
+    [picker dismissViewControllerAnimated:YES completion:nil];
 }
 
 - (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
-    [picker dismissViewControllerAnimated:YES completion:^{
-        menuPanel.hidden = NO;
-    }];
+    [picker dismissViewControllerAnimated:YES completion:nil];
 }
 
 @end
 
-// ==========================================
-// 5. POINT D'ENTRÉE PRINCIPAL
-// ==========================================
-__attribute__((constructor))
-static void initSuperModMenuVIP() {
-    Class dlClass = objc_getClass("CADisplayLink");
-    Method m1 = class_getInstanceMethod(dlClass, sel_registerName("setPreferredFramesPerSecond:"));
-    if (m1) {
-        orig_setPreferredFramesPerSecond = (void (*)(id, SEL, NSInteger))method_getImplementation(m1);
-        method_setImplementation(m1, (IMP)custom_setPreferredFramesPerSecond);
-    }
+// ============================================================================
+// BLOC 4 : MOTEUR 3D OPENGL ES (CAPTURE + AUTO-RESIZE + REMPLACEMENT UIKIT)
+// ============================================================================
 
-    Class vcClass = objc_getClass("UIViewController");
-    Method m2 = class_getInstanceMethod(vcClass, sel_registerName("presentViewController:animated:completion:"));
-    if (m2) {
-        orig_presentViewController = (void (*)(id, SEL, UIViewController *, BOOL, void (^)(void)))method_getImplementation(m2);
-        method_setImplementation(m2, (IMP)custom_presentViewController);
-    }
+// Génère un identifiant unique et stable pour chaque texture 3D
+static NSString *CalculerNomTexture(GLsizei width, GLsizei height, const GLvoid *pixels) {
+    uint32_t signature = 2166136261u;
+    const uint8_t *bytes = (const uint8_t *)pixels;
+    size_t totalBytes = (size_t)width * (size_t)height * 4;
+    size_t pas = totalBytes > 1024 ? (totalBytes / 256) : 4;
 
-    Class viewClass = objc_getClass("UIView");
-    Method m3 = class_getInstanceMethod(viewClass, sel_registerName("didAddSubview:"));
-    if (m3) {
-        orig_didAddSubview = (void (*)(id, SEL, UIView *))method_getImplementation(m3);
-        method_setImplementation(m3, (IMP)custom_didAddSubview);
+    for (size_t i = 0; i < totalBytes; i += pas) {
+        signature ^= bytes[i];
+        signature *= 16777619u;
     }
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [[SuperModController shared] setupUI];
-    });
+    return [NSString stringWithFormat:@"tex_%dx%d_%u.png", width, height, signature];
 }
 
+// Redimensionne automatiquement ton image modifiée (Auto-Resize) pour éviter tout crash OpenGL
+static void *PreparerPixelsModifies(NSString *cheminMod, GLsizei width, GLsizei height, GLenum format) {
+    UIImage *imgMod = [UIImage imageWithContentsOfFile:cheminMod];
+    if (!imgMod || !imgMod.CGImage) return NULL;
+
+    size_t tailleOctets = (size_t)width * (size_t)height * 4;
+    void *bufferPixels = calloc(tailleOctets, 1);
+    if (!bufferPixels) return NULL;
+
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    BOOL estBGRA = (format == GL_BGRA);
+    CGBitmapInfo bitmapInfo = estBGRA
+        ? (kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst)
+        : (kCGBitmapByteOrderDefault | kCGImageAlphaPremultipliedLast);
+
+    CGContextRef context = CGBitmapContextCreate(bufferPixels, width, height, 8, width * 4, colorSpace, bitmapInfo);
+    if (context) {
+        CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+        CGContextDrawImage(context, CGRectMake(0, 0, width, height), imgMod.CGImage);
+        CGContextRelease(context);
+    } else {
+        free(bufferPixels);
+        bufferPixels = NULL;
+    }
+    CGColorSpaceRelease(colorSpace);
+    return bufferPixels;
+}
+
+// 1. Hook principal : glTexImage2D (textures complètes)
+void mod3d_glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *pixels) {
+    if (g_moteurPret && pixels != NULL && level == 0 && (format == GL_RGBA || format == GL_BGRA) && type == GL_UNSIGNED_BYTE && width >= 64 && height >= 64) {
+        NSString *nomTexture = CalculerNomTexture(width, height, pixels);
+
+        // A. Remplacement en direct si activé
+        if (g_remplacementActif) {
+            NSString *cheminMod = [ObtenirDossierMod() stringByAppendingPathComponent:nomTexture];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:cheminMod]) {
+                void *nouveauxPixels = PreparerPixelsModifies(cheminMod, width, height, format);
+                if (nouveauxPixels) {
+                    glTexImage2D(target, level, internalformat, width, height, border, format, type, nouveauxPixels);
+                    free(nouveauxPixels);
+                    return;
+                }
+            }
+        }
+
+        // B. Extraction silencieuse vers nouveau_models.pack si activée
+        if (g_extractionActive) {
+            ConvertirPixelsEnPNG(width, height, format, pixels, nomTexture);
+        }
+    }
+
+    glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
+}
+
+// 2. Hook secondaire : glTexSubImage2D (textures mises à jour dynamiquement en match)
+void mod3d_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels) {
+    if (g_moteurPret && pixels != NULL && level == 0 && (format == GL_RGBA || format == GL_BGRA) && type == GL_UNSIGNED_BYTE && width >= 64 && height >= 64) {
+        NSString *nomTexture = CalculerNomTexture(width, height, pixels);
+
+        if (g_remplacementActif) {
+            NSString *cheminMod = [ObtenirDossierMod() stringByAppendingPathComponent:nomTexture];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:cheminMod]) {
+                void *nouveauxPixels = PreparerPixelsModifies(cheminMod, width, height, format);
+                if (nouveauxPixels) {
+                    glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, nouveauxPixels);
+                    free(nouveauxPixels);
+                    return;
+                }
+            }
+        }
+
+        if (g_extractionActive) {
+            ConvertirPixelsEnPNG(width, height, format, pixels, nomTexture);
+        }
+    }
+
+    glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
+}
+
+DYLD_INTERPOSE(mod3d_glTexImage2D, glTexImage2D)
+DYLD_INTERPOSE(mod3d_glTexSubImage2D, glTexSubImage2D)
+
+// 3. Hook Interface 2D (UIImage) pour changer aussi les logos et icônes du menu
+@implementation UIImage (Mod3DInterface)
++ (UIImage *)mod3d_imageNamed:(NSString *)name {
+    if (g_moteurPret && g_remplacementActif && name.length > 0) {
+        NSString *nomFichier = [name hasSuffix:@".png"] ? name : [name stringByAppendingString:@".png"];
+        NSString *cheminMod = [ObtenirDossierMod() stringByAppendingPathComponent:nomFichier];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:cheminMod]) {
+            UIImage *imgCustom = [UIImage imageWithContentsOfFile:cheminMod];
+            if (imgCustom) return imgCustom;
+        }
+    }
+    return [self mod3d_imageNamed:name];
+}
+@end
+// ============================================================================
+// BLOC 5 : INTERFACE FLOTTANTE NON-BLOQUANTE (APPARAÎTRE / DISPARAÎTRE)
+// ============================================================================
+
+// Fenêtre transparente qui laisse passer tous les clics vers le jeu en dehors du menu
+@interface FenetrePassthrough3D : UIWindow
+@end
+
+@implementation FenetrePassthrough3D
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hitView = [super hitTest:point withEvent:event];
+    if (hitView == self || hitView == self.rootViewController.view) {
+        return nil; // Laisse passer le toucher vers le jeu !
+    }
+    return hitView;
+}
+@end
+
+@interface GestionnaireMenu3D : NSObject
+@property (nonatomic, strong) FenetrePassthrough3D *fenetreOverlay;
+@property (nonatomic, strong) UIButton *bulleFlottante;
+@property (nonatomic, strong) UIView *panneauMenu;
+@property (nonatomic, strong) UILabel *labelCompteur;
+@property (nonatomic, strong) UISwitch *switchExtraction;
+@property (nonatomic, strong) UISwitch *switchRemplacement;
+@property (nonatomic, strong) NSTimer *timerMiseAJour;
++ (instancetype)partage;
+- (void)construireInterface;
+@end
+
+@implementation GestionnaireMenu3D
+
++ (instancetype)partage {
+    static GestionnaireMenu3D *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[GestionnaireMenu3D alloc] init];
+    });
+    return instance;
+}
+
+- (void)construireInterface {
+    if (self.fenetreOverlay) return;
+
+    UIWindowScene *sceneActive = nil;
+    for (UIWindowScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (scene.activationState == UISceneActivationStateForegroundActive) {
+            sceneActive = scene;
+            break;
+        }
+    }
+
+    if (sceneActive) {
+        self.fenetreOverlay = [[FenetrePassthrough3D alloc] initWithWindowScene:sceneActive];
+    } else {
+        self.fenetreOverlay = [[FenetrePassthrough3D alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    }
+
+    self.fenetreOverlay.windowLevel = UIWindowLevelAlert + 100;
+    self.fenetreOverlay.backgroundColor = [UIColor clearColor];
+    UIViewController *vc = [[UIViewController alloc] init];
+    vc.view.backgroundColor = [UIColor clearColor];
+    self.fenetreOverlay.rootViewController = vc;
+    self.fenetreOverlay.hidden = NO;
+
+    // 1. Bulle flottante déplaçable au doigt
+    self.bulleFlottante = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.bulleFlottante.frame = CGRectMake(20, 60, 52, 52);
+    self.bulleFlottante.backgroundColor = [UIColor colorWithRed:0.08 green:0.08 blue:0.10 alpha:0.90];
+    self.bulleFlottante.layer.cornerRadius = 26;
+    self.bulleFlottante.layer.borderWidth = 2.0;
+    self.bulleFlottante.layer.borderColor = [UIColor colorWithRed:0.0 green:0.90 blue:0.46 alpha:1.0].CGColor;
+    [self.bulleFlottante setTitle:@"3D" forState:UIControlStateNormal];
+    [self.bulleFlottante setTitleColor:[UIColor colorWithRed:0.0 green:0.90 blue:0.46 alpha:1.0] forState:UIControlStateNormal];
+    self.bulleFlottante.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    [self.bulleFlottante addTarget:self action:@selector(basculerPanneau) forControlEvents:UIControlEventTouchUpInside];
+
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(deplacerBulle:)];
+    [self.bulleFlottante addGestureRecognizer:pan];
+    [vc.view addSubview:self.bulleFlottante];
+
+    // 2. Geste secret (Triple-tap à 3 doigts sur le jeu) pour faire apparaître/disparaître la bulle
+    UITapGestureRecognizer *tripleTap3Doigts = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(basculerVisibiliteBulle)];
+    tripleTap3Doigts.numberOfTapsRequired = 3;
+    tripleTap3Doigts.numberOfTouchesRequired = 3;
+    tripleTap3Doigts.cancelsTouchesInView = NO; // Ne bloque pas le jeu
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *fenetreJeu = [UIApplication sharedApplication].windows.firstObject;
+        [fenetreJeu addGestureRecognizer:tripleTap3Doigts];
+    });
+
+    // 3. Panneau de contrôle compact (Carbon Black)
+    CGFloat largeurMenu = 280;
+    CGFloat hauteurMenu = 350;
+    CGRect ecran = [UIScreen mainScreen].bounds;
+    self.panneauMenu = [[UIView alloc] initWithFrame:CGRectMake((ecran.size.width - largeurMenu)/2, (ecran.size.height - hauteurMenu)/2, largeurMenu, hauteurMenu)];
+    self.panneauMenu.backgroundColor = [UIColor colorWithRed:0.09 green:0.09 blue:0.11 alpha:0.95];
+    self.panneauMenu.layer.cornerRadius = 16;
+    self.panneauMenu.layer.borderWidth = 1.5;
+    self.panneauMenu.layer.borderColor = [UIColor colorWithRed:0.0 green:0.90 blue:0.46 alpha:0.8].CGColor;
+    self.panneauMenu.hidden = YES;
+    [vc.view addSubview:self.panneauMenu];
+
+    // Titre & Bouton Fermer (X)
+    UILabel *titre = [[UILabel alloc] initWithFrame:CGRectMake(15, 12, 200, 24)];
+    titre.text = @"MOD 3D & PACK STUDIO";
+    titre.textColor = [UIColor colorWithRed:0.0 green:0.90 blue:0.46 alpha:1.0];
+    titre.font = [UIFont boldSystemFontOfSize:14];
+    [self.panneauMenu addSubview:titre];
+
+    UIButton *btnFermer = [UIButton buttonWithType:UIButtonTypeSystem];
+    btnFermer.frame = CGRectMake(largeurMenu - 40, 10, 28, 28);
+    [btnFermer setTitle:@"✕" forState:UIControlStateNormal];
+    [btnFermer setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    btnFermer.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    [btnFermer addTarget:self action:@selector(basculerPanneau) forControlEvents:UIControlEventTouchUpInside];
+    [self.panneauMenu addSubview:btnFermer];
+
+    // Compteur en direct
+    self.labelCompteur = [[UILabel alloc] initWithFrame:CGRectMake(15, 40, largeurMenu - 30, 20)];
+    self.labelCompteur.text = @"Textures 3D extraites : 0";
+    self.labelCompteur.textColor = [UIColor lightGrayColor];
+    self.labelCompteur.font = [UIFont systemFontOfSize:12];
+    [self.panneauMenu addSubview:self.labelCompteur];
+
+    // Switch 1 : Extraction + nouveau_models.pack
+    UILabel *lblExt = [[UILabel alloc] initWithFrame:CGRectMake(15, 72, 180, 24)];
+    lblExt.text = @"Extraction & .pack";
+    lblExt.textColor = [UIColor whiteColor];
+    lblExt.font = [UIFont systemFontOfSize:13];
+    [self.panneauMenu addSubview:lblExt];
+
+    self.switchExtraction = [[UISwitch alloc] initWithFrame:CGRectMake(largeurMenu - 65, 68, 50, 30)];
+    self.switchExtraction.on = g_extractionActive;
+    self.switchExtraction.onTintColor = [UIColor colorWithRed:0.0 green:0.80 blue:0.40 alpha:1.0];
+    [self.switchExtraction addTarget:self action:@selector(changerExtraction:) forControlEvents:UIControlEventValueChanged];
+    [self.panneauMenu addSubview:self.switchExtraction];
+
+    // Switch 2 : Remplacement 3D en direct
+    UILabel *lblRemp = [[UILabel alloc] initWithFrame:CGRectMake(15, 112, 180, 24)];
+    lblRemp.text = @"Activer Mods 3D";
+    lblRemp.textColor = [UIColor whiteColor];
+    lblRemp.font = [UIFont systemFontOfSize:13];
+    [self.panneauMenu addSubview:lblRemp];
+
+    self.switchRemplacement = [[UISwitch alloc] initWithFrame:CGRectMake(largeurMenu - 65, 108, 50, 30)];
+    self.switchRemplacement.on = g_remplacementActif;
+    self.switchRemplacement.onTintColor = [UIColor colorWithRed:0.0 green:0.80 blue:0.40 alpha:1.0];
+    [self.switchRemplacement addTarget:self action:@selector(changerRemplacement:) forControlEvents:UIControlEventValueChanged];
+    [self.panneauMenu addSubview:self.switchRemplacement];
+
+    // Bouton 1 : Exporter vers Galerie Photos iPhone
+    UIButton *btnExportPhotos = [self creerBoutonAction:@"Sauvegarder dans Galerie Photos" y:155 couleur:[UIColor colorWithRed:0.15 green:0.45 blue:0.85 alpha:1.0] action:@selector(actionExporterPhotos)];
+    [self.panneauMenu addSubview:btnExportPhotos];
+
+    // Bouton 2 : Importer depuis Galerie Photos iPhone
+    UIButton *btnImportPhotos = [self creerBoutonAction:@"Importer image depuis Galerie" y:198 couleur:[UIColor colorWithRed:0.0 green:0.65 blue:0.35 alpha:1.0] action:@selector(actionImporterDepuisGalerie)];
+    [self.panneauMenu addSubview:btnImportPhotos];
+
+    // Bouton 3 : Vider le cache
+    UIButton *btnVider = [self creerBoutonAction:@"Vider le cache d'extraction" y:241 couleur:[UIColor colorWithRed:0.75 green:0.20 blue:0.20 alpha:1.0] action:@selector(actionViderCache)];
+    [self.panneauMenu addSubview:btnVider];
+
+    // Bouton 4 : Masquer complètement la bulle (Triple-tap 3 doigts pour revoir)
+    UIButton *btnMasquer = [self creerBoutonAction:@"Masquer bulle (3 doigts x3 = revoir)" y:288 couleur:[UIColor darkGrayColor] action:@selector(basculerVisibiliteBulle)];
+    [self.panneauMenu addSubview:btnMasquer];
+
+    // Actualisation du compteur toutes les 1.5 secondes
+    self.timerMiseAJour = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(actualiserCompteur) userInfo:nil repeats:YES];
+}
+
+- (UIButton *)creerBoutonAction:(NSString *)titre y:(CGFloat)y couleur:(UIColor *)couleur action:(SEL)action {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.frame = CGRectMake(15, y, 250, 36);
+    btn.backgroundColor = couleur;
+    btn.layer.cornerRadius = 8;
+    [btn setTitle:titre forState:UIControlStateNormal];
+    [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    [btn addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
+- (void)deplacerBulle:(UIPanGestureRecognizer *)pan {
+    CGPoint translation = [pan translationInView:self.fenetreOverlay.rootViewController.view];
+    CGPoint centre = self.bulleFlottante.center;
+    centre.x += translation.x;
+    centre.y += translation.y;
+    self.bulleFlottante.center = centre;
+    [pan setTranslation:CGPointZero inView:self.fenetreOverlay.rootViewController.view];
+}
+
+- (void)basculerPanneau {
+    self.panneauMenu.hidden = !self.panneauMenu.hidden;
+}
+
+- (void)basculerVisibiliteBulle {
+    BOOL cacher = !self.bulleFlottante.hidden;
+    self.bulleFlottante.hidden = cacher;
+    if (cacher) {
+        self.panneauMenu.hidden = YES;
+    }
+}
+
+- (void)changerExtraction:(UISwitch *)sender {
+    g_extractionActive = sender.isOn;
+}
+
+- (void)changerRemplacement:(UISwitch *)sender {
+    g_remplacementActif = sender.isOn;
+}
+
+- (void)actualiserCompteur {
+    self.labelCompteur.text = [NSString stringWithFormat:@"Textures 3D extraites : %ld", (long)g_compteurTextures];
+}
+
+- (void)actionExporterPhotos {
+    ExporterToutVersGaleriePhotos();
+    self.labelCompteur.text = @"Exportation vers Photos lancee !";
+}
+
+- (void)actionImporterDepuisGalerie {
+    self.panneauMenu.hidden = YES;
+    UIAlertController *alerte = [UIAlertController alertControllerWithTitle:@"Remplacer une texture 3D"
+                                                                   message:@"Entrez le nom exact de la texture (ex: tex_512x512_12345.png) visible dans galerie_3D.html :"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alerte addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = @"tex_512x512_...png";
+        if (g_listeTexturesNoms.count > 0) {
+            textField.text = [g_listeTexturesNoms lastObject];
+        }
+    }];
+    [alerte addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
+    [alerte addAction:[UIAlertAction actionWithTitle:@"Choisir dans Galerie" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *nomSaisi = alerte.textFields.firstObject.text;
+        if (nomSaisi.length > 0) {
+            [[SelecteurGalerie3D partage] ouvrirGaleriePourTexture:nomSaisi];
+        }
+    }]];
+    [self.fenetreOverlay.rootViewController presentViewController:alerte animated:YES completion:nil];
+}
+
+- (void)actionViderCache {
+    [[NSFileManager defaultManager] removeItemAtPath:ObtenirDossierExtrait() error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:ObtenirCheminNouveauPack() error:nil];
+    [g_texturesTraitees removeAllObjects];
+    [g_listeTexturesNoms removeAllObjects];
+    g_compteurTextures = 0;
+    ObtenirDossierExtrait();
+    self.labelCompteur.text = @"Cache vide (0 texture)";
+}
+
+@end
+
+// ============================================================================
+// BLOC 6 : POINT D'ENTRÉE SÉCURISÉ (SAFE BOOT 5 SECONDES) & HOOK UIIMAGE
+// ============================================================================
+
+__attribute__((constructor))
+static void InitialiserMod3DComplet(void) {
+    // 1. Préparation de la file d'attente en arrière-plan et des dossiers LiveContainer
+    g_queuePack = dispatch_queue_create("com.mod3d.packbuilder", DISPATCH_QUEUE_SERIAL);
+    ObtenirDossierExtrait();
+    ObtenirDossierMod();
+
+    // 2. Activation de l'interception des images d'interface (UIImage)
+    Method origImg = class_getClassMethod([UIImage class], @selector(imageNamed:));
+    Method modImg = class_getClassMethod([UIImage class], @selector(mod3d_imageNamed:));
+    if (origImg && modImg) {
+        method_exchangeImplementations(origImg, modImg);
+    }
+
+    // 3. Démarrage différé (Safe Boot de 5 secondes) pour éviter tout crash anti-tamper au lancement
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        g_moteurPret = YES;
+        [[GestionnaireMenu3D partage] construireInterface];
+    });
+}
