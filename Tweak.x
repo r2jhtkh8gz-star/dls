@@ -501,3 +501,117 @@ static void mod3d_mtlReplaceRegion(id self, SEL _cmd, MTLRegion region, NSUInteg
     self.timerMiseAJour = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(actualiserCompteur) userInfo:nil repeats:YES];
 
      }
+// ============================================================================
+// BLOC 4C / 3 : ACTIONS DES BOUTONS & POINT D'ENTRÉE METAL / UNITY
+// ============================================================================
+
+- (UIButton *)btn:(NSString *)t y:(CGFloat)y c:(UIColor *)c a:(SEL)a {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.frame = CGRectMake(15, y, 250, 36);
+    b.backgroundColor = c;
+    b.layer.cornerRadius = 8;
+    [b setTitle:t forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    [b addTarget:self action:a forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+- (void)deplacerBulle:(UIPanGestureRecognizer *)pan {
+    CGPoint t = [pan translationInView:self.fenetreOverlay.rootViewController.view];
+    self.bulleFlottante.center = CGPointMake(self.bulleFlottante.center.x + t.x, self.bulleFlottante.center.y + t.y);
+    [pan setTranslation:CGPointZero inView:self.fenetreOverlay.rootViewController.view];
+}
+
+- (void)basculerPanneau {
+    self.panneauMenu.hidden = !self.panneauMenu.hidden;
+}
+
+- (void)basculerVisibiliteBulle {
+    self.bulleFlottante.hidden = !self.bulleFlottante.hidden;
+    if (self.bulleFlottante.hidden) {
+        self.panneauMenu.hidden = YES;
+    }
+}
+
+- (void)changerExtraction:(UISwitch *)s {
+    g_extractionActive = s.isOn;
+}
+
+- (void)changerRemplacement:(UISwitch *)s {
+    g_remplacementActif = s.isOn;
+}
+
+- (void)actualiserCompteur {
+    self.labelCompteur.text = [NSString stringWithFormat:@"Textures 3D extraites : %ld", (long)g_compteurTextures];
+}
+
+- (void)actionExporterPhotos {
+    ExporterToutVersGaleriePhotos();
+    self.labelCompteur.text = @"Exportation vers Photos lancee !";
+}
+
+- (void)actionChargerFichierPack {
+    self.panneauMenu.hidden = YES;
+    [[SelecteurGalerie3D partage] ouvrirExplorateurDepuisVC:self.fenetreOverlay.rootViewController];
+}
+
+- (void)actionImporterDepuisGalerie {
+    self.panneauMenu.hidden = YES;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Remplacer texture 3D"
+                                                                   message:@"Nom exact de l'image (ex: tex_512x512_...png) :"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        if (g_listeTexturesNoms.count > 0) tf.text = [g_listeTexturesNoms lastObject];
+    }];
+    [a addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Ouvrir ma Galerie" style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+        NSString *nomSaisi = a.textFields.firstObject.text;
+        if (nomSaisi.length > 0) {
+            [[SelecteurGalerie3D partage] ouvrirGalerieForcéeDepuisVC:self.fenetreOverlay.rootViewController pourTexture:nomSaisi];
+        }
+    }]];
+    [self.fenetreOverlay.rootViewController presentViewController:a animated:YES completion:nil];
+}
+
+- (void)actionViderCache {
+    [[NSFileManager defaultManager] removeItemAtPath:ObtenirDossierExtrait() error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:ObtenirCheminNouveauPack() error:nil];
+    [g_texturesTraitees removeAllObjects];
+    [g_listeTexturesNoms removeAllObjects];
+    g_compteurTextures = 0;
+    ObtenirDossierExtrait();
+    self.labelCompteur.text = @"Cache vide (0 texture)";
+}
+
+@end
+
+// ============================================================================
+// POINT D'ENTRÉE (ACTIVATION METAL + UNITY + INTERFACE)
+// ============================================================================
+__attribute__((constructor))
+static void InitialiserMod3DComplet(void) {
+    g_queuePack = dispatch_queue_create("com.mod3d.packbuilder", DISPATCH_QUEUE_SERIAL);
+    ObtenirDossierExtrait();
+    ObtenirDossierMod();
+
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (device) {
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
+        id<MTLTexture> dummyTex = [device newTextureWithDescriptor:desc];
+        if (dummyTex) {
+            Class mtlClass = [dummyTex class];
+            SEL sel = @selector(replaceRegion:mipmapLevel:withBytes:bytesPerRow:);
+            Method m = class_getInstanceMethod(mtlClass, sel);
+            if (m) {
+                orig_mtlReplaceRegion = method_getImplementation(m);
+                method_setImplementation(m, (IMP)mod3d_mtlReplaceRegion);
+            }
+        }
+    }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        g_bouclierExitActif = YES;
+        [[GestionnaireMenu3D partage] construireInterface];
+    });
+}
